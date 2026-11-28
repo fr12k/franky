@@ -7198,7 +7198,8 @@ test "proxy: initSession activates --mcp-code-mode (SDK + bridge + code_exec + s
     const gpa = testing.allocator;
 
     // Spin up a tiny mock MCP HTTP server serving initialize + tools/list.
-    var listen_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    const loopback = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var listen_addr = loopback;
     var mcp_srv = try std.Io.net.IpAddress.listen(&listen_addr, io, .{
         .kernel_backlog = 8,
         .reuse_address = true,
@@ -7267,7 +7268,18 @@ test "proxy: initSession activates --mcp-code-mode (SDK + bridge + code_exec + s
 
     var mock = MockMcp{ .srv = &mcp_srv, .io = io };
     const mock_thread = try std.Thread.spawn(.{}, MockMcp.run, .{&mock});
-    defer mock_thread.join();
+    defer {
+        // Wake a blocked accept before joining if initialization failed
+        // before issuing all mock requests. Closing the listening socket
+        // does not necessarily interrupt accept; a loopback connection does.
+        var wake_addr = loopback;
+        wake_addr.setPort(port);
+        if (wake_addr.connect(io, .{ .mode = .stream })) |wake| {
+            var stream = wake;
+            stream.close(io);
+        } else |_| {}
+        mock_thread.join();
+    }
 
     // Scratch workspace for `.franky/mcp_sdk/` + MCP config JSON file.
     var tmp_dir = testing.tmpDir(.{});

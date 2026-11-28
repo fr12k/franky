@@ -1833,6 +1833,7 @@ pub fn setupMcpCodeMode(
         ai.log.log(.err, "mcp-code", "resolve", "bridge init failed: {s}; disabling code mode", .{@errorName(err)});
         return tools;
     };
+    errdefer bridge.deinitSelf();
     for (mcp_only) |t| {
         const ctx: *mcp_mod.McpToolCtx = @ptrCast(@alignCast(t.ctx orelse continue));
         bridge.registerTool(ctx) catch {};
@@ -1862,12 +1863,14 @@ pub fn setupMcpCodeMode(
         .sdk_dir = sdk_dir,
         .allow_unsandboxed = false,
     };
-    mcp_bridge_ptr.* = bridge;
-    mcp_code_exec_ctx_ptr.* = ce_ctx;
-
+    // Complete every fallible allocation before publishing bridge/ctx to
+    // the caller. A failure after the listener starts is covered by the
+    // bridge errdefer above.
     // Remove raw mcp__* tools from the model's tool list, add code_exec.
     const stripped = try stripMcpTools(arena, tools);
     const out = try arena.alloc(at.AgentTool, stripped.len + 1);
+    mcp_bridge_ptr.* = bridge;
+    mcp_code_exec_ctx_ptr.* = ce_ctx;
     @memcpy(out[0..stripped.len], stripped);
     out[stripped.len] = tools_mod.code_exec.toolWithCtx(ce_ctx);
     ai.log.log(.info, "mcp-code", "resolve", "code mode active: {d} MCP server(s) via SDK + code_exec", .{servers});

@@ -427,7 +427,7 @@ const file_ops_tool_names = [_][]const u8{ "read", "write", "edit", "ls", "find"
 const bash_runner_tool_names = [_][]const u8{ "bash", "ls", "find", "grep", "memory_search", "memory_save", "memory_list" };
 /// MCP preset: read + write + all mcp__ tools. Keeps MCP tool schemas
 /// (which can be large) out of the main agent's context.
-const mcp_tool_names = [_][]const u8{ "read", "write" };
+const mcp_tool_names = [_][]const u8{ "read", "write", "code_exec" };
 
 fn buildResearchTools(alloc: std.mem.Allocator, parent: []const at.AgentTool) ![]at.AgentTool {
     return selectTools(alloc, parent, &research_tool_names);
@@ -531,7 +531,7 @@ pub fn registerBuiltinPresets(reg: *PresetRegistry) !void {
         \\You are an MCP sub-agent. Your job is to call external MCP server tools to complete the task.
         \\Look at your available tools list — any tool whose name starts with mcp__ is an external
         \\MCP server tool (e.g. mcp__atlassian__search_issues, mcp__slack__post_message, mcp__argocd__list_applications).
-        \\ALWAYS use these mcp__ tools to query external systems instead of reporting that you cannot access them.
+        \\ALWAYS use these mcp__ tools to query external systems instead of reporting that you cannot access them. In code mode, use code_exec with the Python SDK in .franky/mcp_sdk/ instead.
         \\You also have read and write for file context.
         \\When finished, write your final answer as a clear, self-contained summary.
         ,
@@ -2096,6 +2096,20 @@ test "selectToolsWithMcp: includes mcp__ tools from parent" {
     try testing.expectEqual(@as(usize, 2), sub.len);
     try testing.expectEqualStrings("read", sub[0].name);
     try testing.expectEqualStrings("mcp__atlassian__search", sub[1].name);
+}
+
+test "mcp preset: selects code_exec when code mode replaces direct MCP tools" {
+    const gpa = testing.allocator;
+    const parent = [_]at.AgentTool{
+        .{ .name = "read", .description = "", .parameters_json = "{}", .execute = undefined },
+        .{ .name = "write", .description = "", .parameters_json = "{}", .execute = undefined },
+        .{ .name = "code_exec", .description = "", .parameters_json = "{}", .execute = undefined },
+    };
+
+    const sub = try buildMcpTools(gpa, &parent);
+    defer gpa.free(sub);
+    try testing.expectEqual(@as(usize, 3), sub.len);
+    try testing.expectEqualStrings("code_exec", sub[2].name);
 }
 
 test "PresetRegistry: SDK preset overrides built-in with same name" {
