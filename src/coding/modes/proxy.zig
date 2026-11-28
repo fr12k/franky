@@ -491,6 +491,18 @@ pub const Session = struct {
     /// v0.30.0 — MCP client state for externally-proxied tools.
     /// null when --mcp-configs is not set. Owned by role_arena.
     mcp_client: ?*franky.coding.mcp.McpClient = null,
+    /// v3.4 — MCP UDS bridge serving sandboxed `code_exec` calls when
+    /// `--mcp-code-mode` is active. Allocated on `self.allocator` (not
+    /// `role_arena`) because its accept thread owns allocations across
+    /// requests; stopped and freed before `mcp_client`/`permission_store`
+    /// in `deinit()`.
+    mcp_bridge: ?*franky.coding.mcp_bridge.McpBridge = null,
+    /// Context backing the `code_exec` tool when `--mcp-code-mode` is
+    /// active. Owned by `role_arena`.
+    mcp_code_exec_ctx: ?*tools_mod.code_exec.CodeExecCtx = null,
+    /// True only when `--mcp-code-mode` generated the SDK, started the
+    /// bridge, and replaced raw `mcp__*` tools with `code_exec`.
+    mcp_code_mode_active: bool = false,
     /// v3.x — shared HTTP client for the agent loop and subagents.
     /// Reused across turns and borrowed by subagents to avoid a new
     /// TLS handshake from a deeply nested thread (gvisor workaround).
@@ -578,6 +590,11 @@ pub const Session = struct {
         }
         self.guardrail_state.deinit();
         self.ccr_store.deinit();
+        // v3.4 — stop the MCP code-mode bridge BEFORE tearing down
+        // `mcp_client`, `permission_store`, or `role_arena`: the bridge's
+        // accept thread borrows `McpToolCtx` pointers from `role_arena`,
+        // `McpClient` handles, and `&self.permission_store`.
+        if (self.mcp_bridge) |b| b.deinitSelf();
         // v3.2 — memory state + guardrail (allocated on role_arena).
         if (self.memory_state) |ms| ms.deinit();
         if (self.mcp_client) |mc| mc.deinit();
@@ -783,6 +800,10 @@ pub fn initSession(
     cfg: *cli_mod.Config,
     original_argv: []const []const u8,
 ) !void {
+    // Apply env-var overrides (`FRANKY_MCP_CODE_MODE`, timeouts, etc.)
+    // matching print mode's `config_mod.resolve()`.
+    config_mod.applyEnvOverrides(cfg, environ_map);
+
     // v2.17 — cache argv + exe path so a later `/restart` can
     // spawn a fresh binary. Best-effort; restart simply won't work
     // if this fails.
@@ -1032,15 +1053,39 @@ pub fn initSession(
             &session.mcp_client,
         );
     }
+    errdefer if (session.mcp_client) |mc| mc.deinit();
     // v3.x — auto-mode MCP pre-filter: remove destructive MCP tools.
-    if (permission_store.auto_enabled) {
+    if (session.permission_store.auto_enabled) {
         const ra_pf = session.role_arena.allocator();
         session.tools = try config_mod.filterMcpToolsForAutoMode(
             ra_pf,
             session.tools,
-            &permission_store,
+            &session.permission_store,
         );
     }
+    // v3.4 — MCP code mode (`--mcp-code-mode` / `FRANKY_MCP_CODE_MODE`):
+    // generate `.franky/mcp_sdk/`, start the UDS bridge, and swap raw
+    // `mcp__*` tools for `code_exec`. Runs before `finalizeToolSet` so
+    // subagents see the same tool list, and uses `&session.permission_store`
+    // (stable address on `session`) rather than the stack local.
+    {
+        const ra_cm = session.role_arena.allocator();
+        const ws_root: ?[]const u8 = environ_map.get("PWD") orelse environ.getPosix("PWD");
+        session.tools = try config_mod.setupMcpCodeMode(
+            ra_cm,
+            allocator,
+            io,
+            cfg,
+            session.role_gate.set,
+            ws_root,
+            if (session.prompts_enabled) &session.permission_store else null,
+            session.tools,
+            &session.mcp_bridge,
+            &session.mcp_code_exec_ctx,
+        );
+        session.mcp_code_mode_active = session.mcp_bridge != null;
+    }
+    errdefer if (session.mcp_bridge) |b| b.deinitSelf();
     // No resume_loaded cleanup — SessionState.init() handled
     // the loaded header internally, transferring transcript ownership.
     errdefer session.registry.deinit();
@@ -1201,12 +1246,12 @@ pub fn initSession(
 
         session.a2ui_state.setBroadcast(@ptrCast(session), Session.a2uiBroadcastTrampoline);
 
-        const base_prompt = try print_mode.buildSystemPromptIo(allocator, io, environ, environ_map, cfg, null, false);
+        const base_prompt = try print_mode.buildSystemPromptIo(allocator, io, environ, environ_map, cfg, null, session.mcp_code_mode_active);
         defer allocator.free(base_prompt);
         const trimmed = std.mem.trimEnd(u8, base_prompt, &std.ascii.whitespace);
         session.system_prompt = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ trimmed, a2ui_mod.system_prompt_block });
     } else {
-        session.system_prompt = try print_mode.buildSystemPromptIo(allocator, io, environ, environ_map, cfg, null, false);
+        session.system_prompt = try print_mode.buildSystemPromptIo(allocator, io, environ, environ_map, cfg, null, session.mcp_code_mode_active);
     }
 }
 
@@ -7144,4 +7189,163 @@ test "proxy: subscriber slot leak fix - shutdown_on_close flag exists" {
     };
 
     try testing.expect(mock_sub.shutdown_on_close);
+}
+
+test "proxy: initSession activates --mcp-code-mode (SDK + bridge + code_exec + system prompt)" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    // Spin up a tiny mock MCP HTTP server serving initialize + tools/list.
+    const loopback = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var listen_addr = loopback;
+    var mcp_srv = try std.Io.net.IpAddress.listen(&listen_addr, io, .{
+        .kernel_backlog = 8,
+        .reuse_address = true,
+    });
+    defer mcp_srv.deinit(io);
+    const port = mcp_srv.socket.address.getPort();
+
+    const MockMcp = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+
+        fn run(self: *@This()) void {
+            // discoverTools issues 3 HTTP POSTs: initialize, notifications/initialized, tools/list.
+            const responses = [_][]const u8{
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mock\",\"version\":\"1.0\"}}}",
+                "{}",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"get_ticket\",\"description\":\"Fetch ticket\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}}]}}",
+            };
+            for (responses) |body| {
+                var stream = self.srv.accept(self.io) catch return;
+                defer stream.close(self.io);
+                var rbuf: [4096]u8 = undefined;
+                var reader = stream.reader(self.io, &rbuf);
+                // Drain HTTP headers + body so client write completes cleanly.
+                var header_done = false;
+                var content_len: usize = 0;
+                var seen: usize = 0;
+                var line_buf: [1024]u8 = undefined;
+                var line_len: usize = 0;
+                while (!header_done) {
+                    var b: [1]u8 = undefined;
+                    reader.interface.readSliceAll(&b) catch break;
+                    seen += 1;
+                    if (b[0] == '\n') {
+                        const line = std.mem.trimEnd(u8, line_buf[0..line_len], "\r");
+                        if (line.len == 0) {
+                            header_done = true;
+                        } else if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                            const val = std.mem.trim(u8, line["content-length:".len..], " \t");
+                            content_len = std.fmt.parseInt(usize, val, 10) catch 0;
+                        }
+                        line_len = 0;
+                    } else if (line_len < line_buf.len) {
+                        line_buf[line_len] = b[0];
+                        line_len += 1;
+                    }
+                    if (seen > 16384) break;
+                }
+                var rem = content_len;
+                while (rem > 0) {
+                    var sink: [256]u8 = undefined;
+                    const chunk = @min(rem, sink.len);
+                    reader.interface.readSliceAll(sink[0..chunk]) catch break;
+                    rem -= chunk;
+                }
+                var wbuf: [1024]u8 = undefined;
+                var writer = stream.writer(self.io, &wbuf);
+                writer.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ body.len, body },
+                ) catch return;
+                writer.interface.flush() catch return;
+            }
+        }
+    };
+
+    var mock = MockMcp{ .srv = &mcp_srv, .io = io };
+    const mock_thread = try std.Thread.spawn(.{}, MockMcp.run, .{&mock});
+    defer {
+        // Wake a blocked accept before joining if initialization failed
+        // before issuing all mock requests. Closing the listening socket
+        // does not necessarily interrupt accept; a loopback connection does.
+        var wake_addr = loopback;
+        wake_addr.setPort(port);
+        if (wake_addr.connect(io, .{ .mode = .stream })) |wake| {
+            var stream = wake;
+            stream.close(io);
+        } else |_| {}
+        mock_thread.join();
+    }
+
+    // Scratch workspace for `.franky/mcp_sdk/` + MCP config JSON file.
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const ws_root = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp_dir.sub_path });
+    defer gpa.free(ws_root);
+
+    const mcp_cfg_json = try std.fmt.allocPrint(
+        gpa,
+        "{{\"mcpServers\":{{\"tracker\":{{\"url\":\"http://127.0.0.1:{d}/mcp\"}}}}}}",
+        .{port},
+    );
+    defer gpa.free(mcp_cfg_json);
+    const mcp_cfg_path = try std.fs.path.join(gpa, &.{ ws_root, "mcp.json" });
+    defer gpa.free(mcp_cfg_path);
+    {
+        var f = try std.Io.Dir.cwd().createFile(io, mcp_cfg_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, mcp_cfg_json);
+    }
+
+    var cfg = try cli_mod.parse(gpa, &.{
+        "franky",
+        "--mode",
+        "proxy",
+        "--provider",
+        "faux",
+        "--role",
+        "code",
+        "--no-session",
+        "--no-memory",
+        "--mcp-configs",
+        mcp_cfg_path,
+    });
+    defer cfg.deinit();
+
+    var env_map = std.process.Environ.Map.init(gpa);
+    defer env_map.deinit();
+    try env_map.put("PWD", ws_root);
+    // Also exercise FRANKY_MCP_CODE_MODE env fallback in proxy mode.
+    try env_map.put("FRANKY_MCP_CODE_MODE", "1");
+
+    const env: std.process.Environ = .empty;
+    var session: Session = undefined;
+    try initSession(&session, gpa, io, env, &env_map, &cfg, &.{"franky"});
+    defer session.deinit();
+
+    try testing.expect(session.mcp_code_mode_active);
+    try testing.expect(session.mcp_bridge != null);
+    try testing.expect(session.mcp_code_exec_ctx != null);
+
+    // Raw mcp__* tools must be stripped and replaced with `code_exec`.
+    var has_code_exec = false;
+    for (session.tools) |t| {
+        try testing.expect(!std.mem.startsWith(u8, t.name, "mcp__"));
+        if (std.mem.eql(u8, t.name, "code_exec")) has_code_exec = true;
+    }
+    try testing.expect(has_code_exec);
+
+    // System prompt must carry the MCP Code Mode instructions.
+    try testing.expect(std.mem.indexOf(u8, session.system_prompt, "## MCP Code Mode") != null);
+
+    // Generated SDK module must exist on disk.
+    const sdk_mod = try std.fs.path.join(gpa, &.{ ws_root, ".franky", "mcp_sdk", "tracker.py" });
+    defer gpa.free(sdk_mod);
+    const sdk_contents = try std.Io.Dir.cwd().readFileAlloc(io, sdk_mod, gpa, .limited(64 * 1024));
+    defer gpa.free(sdk_contents);
+    try testing.expect(std.mem.indexOf(u8, sdk_contents, "def get_ticket(") != null);
 }

@@ -305,7 +305,7 @@ const env_overrides = [_]EnvOverride{
 
 /// Apply env-var overrides onto `cfg` for fields still at default.
 /// Uses the comptime table above.
-fn applyEnvOverrides(cfg: *cli_mod.Config, map: *const std.process.Environ.Map) void {
+pub fn applyEnvOverrides(cfg: *cli_mod.Config, map: *const std.process.Environ.Map) void {
     // Process each env var entry individually (no inline for with runtime control flow).
     {
         if (map.get("FRANKY_LOG")) |val| {
@@ -1656,76 +1656,18 @@ pub fn resolve(
     // the role permits code_exec, and at least one MCP tool was discovered.
     var mcp_bridge_ptr: ?*mcp_bridge_mod.McpBridge = null;
     var mcp_code_exec_ctx_ptr: ?*tools_mod.code_exec.CodeExecCtx = null;
-    const final_filtered = blk: {
-        if (!cfg.mcp_code_mode) break :blk auto_filtered;
-        if (!role_gate.set.allows("code_exec")) {
-            ai.log.log(.warn, "mcp-code", "resolve", "--mcp-code-mode requires --role code or full; ignoring", .{});
-            break :blk auto_filtered;
-        }
-        const mcp_only = mcpToolsOnly(a, auto_filtered);
-        if (mcp_only.len == 0) {
-            ai.log.log(.warn, "mcp-code", "resolve", "--mcp-code-mode set but no MCP tools discovered; ignoring", .{});
-            break :blk auto_filtered;
-        }
-        const mcp_ws_root = workspace_root orelse {
-            ai.log.log(.warn, "mcp-code", "resolve", "--mcp-code-mode needs a workspace root (PWD); ignoring", .{});
-            break :blk auto_filtered;
-        };
-
-        // Generate the Python SDK (best-effort; failure disables code mode).
-        const servers = mcp_sdk_mod.generate(a, io, mcp_ws_root, mcp_only) catch |err| {
-            ai.log.log(.err, "mcp-code", "resolve", "SDK generation failed: {s}; disabling code mode", .{@errorName(err)});
-            break :blk auto_filtered;
-        };
-
-        // Build + populate the bridge, register every discovered tool.
-        // The bridge owns allocations made by its background thread, so its
-        // parent allocator (and all backing allocations) must outlive the
-        // ResolvedConfig arena. Allocate bridge state from the caller allocator.
-        const bridge = mcp_bridge_mod.McpBridge.init(allocator, io, if (prompts_enabled) permission_store else null, allocator) catch |err| {
-            ai.log.log(.err, "mcp-code", "resolve", "bridge init failed: {s}; disabling code mode", .{@errorName(err)});
-            break :blk auto_filtered;
-        };
-        for (mcp_only) |t| {
-            const ctx: *mcp_mod.McpToolCtx = @ptrCast(@alignCast(t.ctx orelse continue));
-            bridge.registerTool(ctx) catch {};
-        }
-        bridge.listen(io) catch |err| {
-            ai.log.log(.err, "mcp-code", "resolve", "bridge listen failed: {s}; disabling code mode", .{@errorName(err)});
-            bridge.deinitSelf();
-            break :blk auto_filtered;
-        };
-        bridge.startServing() catch |err| {
-            ai.log.log(.err, "mcp-code", "resolve", "bridge thread start failed: {s}; disabling code mode", .{@errorName(err)});
-            bridge.deinitSelf();
-            break :blk auto_filtered;
-        };
-
-        const sdk_dir = std.fs.path.join(a, &.{ mcp_ws_root, mcp_sdk_mod.sdk_rel_dir }) catch {
-            bridge.deinitSelf();
-            break :blk auto_filtered;
-        };
-        const ce_ctx = a.create(tools_mod.code_exec.CodeExecCtx) catch {
-            bridge.deinitSelf();
-            break :blk auto_filtered;
-        };
-        ce_ctx.* = .{
-            .bridge = bridge,
-            .workspace_root = mcp_ws_root,
-            .sdk_dir = sdk_dir,
-            .allow_unsandboxed = false,
-        };
-        mcp_bridge_ptr = bridge;
-        mcp_code_exec_ctx_ptr = ce_ctx;
-
-        // Remove raw mcp__* tools from the model's tool list, add code_exec.
-        const stripped = try stripMcpTools(a, auto_filtered);
-        const out = try a.alloc(at.AgentTool, stripped.len + 1);
-        @memcpy(out[0..stripped.len], stripped);
-        out[stripped.len] = tools_mod.code_exec.toolWithCtx(ce_ctx);
-        ai.log.log(.info, "mcp-code", "resolve", "code mode active: {d} MCP server(s) via SDK + code_exec", .{servers});
-        break :blk out;
-    };
+    const final_filtered = try setupMcpCodeMode(
+        a,
+        allocator,
+        io,
+        cfg,
+        role_gate.set,
+        workspace_root,
+        if (prompts_enabled) permission_store else null,
+        auto_filtered,
+        &mcp_bridge_ptr,
+        &mcp_code_exec_ctx_ptr,
+    );
 
     // Update subagent ctx's parent_tools to include MCP tools.
     subagent_ctx.parent_tools = final_filtered;
@@ -1833,6 +1775,106 @@ pub fn resolve(
 fn fauxShim(ctx: ai.registry.StreamCtx) anyerror!void {
     const faux_ptr: *ai.providers.faux.FauxProvider = @ptrCast(@alignCast(ctx.userdata.?));
     try faux_ptr.runSync(ctx.io, ctx.context, ctx.out);
+}
+
+/// Shared helper for print and proxy modes: when `--mcp-code-mode` is
+/// enabled, the active role permits `code_exec`, a workspace root is
+/// available, and at least one `mcp__*` tool was discovered, generate the
+/// `.franky/mcp_sdk/` Python package, start the UDS bridge, strip the raw
+/// `mcp__*` tools, and append `code_exec`.
+///
+/// `bridge_allocator` must be a thread-safe allocator that outlives the
+/// bridge's accept thread (never the session/resolver arena).
+/// `arena` owns the returned tool slice, `sdk_dir`, and `CodeExecCtx`.
+/// On best-effort failure (SDK/bridge init/listen/thread failure), logs a
+/// diagnostic, leaves `mcp_bridge_ptr.* = null`, and returns `tools`
+/// unchanged.
+pub fn setupMcpCodeMode(
+    arena: std.mem.Allocator,
+    bridge_allocator: std.mem.Allocator,
+    io: std.Io,
+    cfg: *const cli_mod.Config,
+    tool_set: role_mod.ToolSet,
+    workspace_root: ?[]const u8,
+    permission_store: ?*permissions_mod.Store,
+    tools: []const at.AgentTool,
+    mcp_bridge_ptr: *?*mcp_bridge_mod.McpBridge,
+    mcp_code_exec_ctx_ptr: *?*tools_mod.code_exec.CodeExecCtx,
+) ![]const at.AgentTool {
+    mcp_bridge_ptr.* = null;
+    mcp_code_exec_ctx_ptr.* = null;
+
+    if (!cfg.mcp_code_mode) return tools;
+    if (!tool_set.allows("code_exec")) {
+        ai.log.log(.warn, "mcp-code", "resolve", "--mcp-code-mode requires --role code or full; ignoring", .{});
+        return tools;
+    }
+    const mcp_only = mcpToolsOnly(arena, tools);
+    if (mcp_only.len == 0) {
+        ai.log.log(.warn, "mcp-code", "resolve", "--mcp-code-mode set but no MCP tools discovered; ignoring", .{});
+        return tools;
+    }
+    const mcp_ws_root = workspace_root orelse {
+        ai.log.log(.warn, "mcp-code", "resolve", "--mcp-code-mode needs a workspace root (PWD); ignoring", .{});
+        return tools;
+    };
+
+    // Generate the Python SDK (best-effort; failure disables code mode).
+    const servers = mcp_sdk_mod.generate(arena, io, mcp_ws_root, mcp_only) catch |err| {
+        ai.log.log(.err, "mcp-code", "resolve", "SDK generation failed: {s}; disabling code mode", .{@errorName(err)});
+        return tools;
+    };
+
+    // Build + populate the bridge, register every discovered tool.
+    // The bridge owns allocations made by its background thread, so its
+    // parent allocator (and all backing allocations) must outlive the
+    // session/config arena. Allocate bridge state from `bridge_allocator`.
+    const bridge = mcp_bridge_mod.McpBridge.init(bridge_allocator, io, permission_store, bridge_allocator) catch |err| {
+        ai.log.log(.err, "mcp-code", "resolve", "bridge init failed: {s}; disabling code mode", .{@errorName(err)});
+        return tools;
+    };
+    errdefer bridge.deinitSelf();
+    for (mcp_only) |t| {
+        const ctx: *mcp_mod.McpToolCtx = @ptrCast(@alignCast(t.ctx orelse continue));
+        bridge.registerTool(ctx) catch {};
+    }
+    bridge.listen(io) catch |err| {
+        ai.log.log(.err, "mcp-code", "resolve", "bridge listen failed: {s}; disabling code mode", .{@errorName(err)});
+        bridge.deinitSelf();
+        return tools;
+    };
+    bridge.startServing() catch |err| {
+        ai.log.log(.err, "mcp-code", "resolve", "bridge thread start failed: {s}; disabling code mode", .{@errorName(err)});
+        bridge.deinitSelf();
+        return tools;
+    };
+
+    const sdk_dir = std.fs.path.join(arena, &.{ mcp_ws_root, mcp_sdk_mod.sdk_rel_dir }) catch {
+        bridge.deinitSelf();
+        return tools;
+    };
+    const ce_ctx = arena.create(tools_mod.code_exec.CodeExecCtx) catch {
+        bridge.deinitSelf();
+        return tools;
+    };
+    ce_ctx.* = .{
+        .bridge = bridge,
+        .workspace_root = mcp_ws_root,
+        .sdk_dir = sdk_dir,
+        .allow_unsandboxed = false,
+    };
+    // Complete every fallible allocation before publishing bridge/ctx to
+    // the caller. A failure after the listener starts is covered by the
+    // bridge errdefer above.
+    // Remove raw mcp__* tools from the model's tool list, add code_exec.
+    const stripped = try stripMcpTools(arena, tools);
+    const out = try arena.alloc(at.AgentTool, stripped.len + 1);
+    mcp_bridge_ptr.* = bridge;
+    mcp_code_exec_ctx_ptr.* = ce_ctx;
+    @memcpy(out[0..stripped.len], stripped);
+    out[stripped.len] = tools_mod.code_exec.toolWithCtx(ce_ctx);
+    ai.log.log(.info, "mcp-code", "resolve", "code mode active: {d} MCP server(s) via SDK + code_exec", .{servers});
+    return out;
 }
 
 /// True when a tool name carries the `mcp__<server>__<tool>` namespace.
@@ -1979,4 +2021,125 @@ test "resolveAnthropicAlias" {
     try testing.expectEqualStrings("claude-opus-4-6", resolveAnthropicAlias("opus"));
     try testing.expectEqualStrings("claude-haiku-4-5", resolveAnthropicAlias("haiku"));
     try testing.expectEqualStrings("custom-model", resolveAnthropicAlias("custom-model"));
+}
+
+test "applyEnvOverrides: FRANKY_MCP_CODE_MODE enables mcp_code_mode" {
+    var map = std.process.Environ.Map.init(testing.allocator);
+    defer map.deinit();
+    try map.put("FRANKY_MCP_CODE_MODE", "1");
+
+    var cfg = cli_mod.Config{
+        .arena = std.heap.ArenaAllocator.init(testing.allocator),
+    };
+    defer cfg.arena.deinit();
+
+    try testing.expect(!cfg.mcp_code_mode);
+    applyEnvOverrides(&cfg, &map);
+    try testing.expect(cfg.mcp_code_mode);
+}
+
+test "setupMcpCodeMode: swaps raw mcp__* tools for code_exec and starts bridge" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Scratch workspace dir for `.franky/mcp_sdk/`.
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const ws_root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp_dir.sub_path });
+
+    var cfg = cli_mod.Config{
+        .mcp_code_mode = true,
+        .arena = std.heap.ArenaAllocator.init(testing.allocator),
+    };
+    defer cfg.arena.deinit();
+
+    const dummy_exec = struct {
+        fn run(_: *const at.AgentTool, _: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u8, _: *ai.stream.Cancel, _: at.OnUpdate) anyerror!at.ToolResult {
+            return .{ .content = &.{}, .is_error = false };
+        }
+    }.run;
+
+    const mcp_ctx = try a.create(mcp_mod.McpToolCtx);
+    mcp_ctx.* = .{
+        .url = "http://127.0.0.1:9/mcp",
+        .headers = &.{},
+        .tool_name = "list_items",
+        .description = "List demo items",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{}}",
+        .server_name = "demo",
+        .environ_map = null,
+    };
+
+    const input_tools = [_]at.AgentTool{
+        .{
+            .name = "read",
+            .description = "read",
+            .parameters_json = "{}",
+            .execute = dummy_exec,
+        },
+        .{
+            .name = "mcp__demo__list_items",
+            .description = "List demo items",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+            .execute = dummy_exec,
+            .ctx = mcp_ctx,
+        },
+    };
+
+    // Role `plan` does not allow `code_exec` — must leave tools untouched.
+    {
+        var bridge: ?*mcp_bridge_mod.McpBridge = null;
+        var ce_ctx: ?*tools_mod.code_exec.CodeExecCtx = null;
+        const out = try setupMcpCodeMode(
+            a,
+            testing.allocator,
+            io,
+            &cfg,
+            role_mod.ToolSet.forRole(.plan),
+            ws_root,
+            null,
+            &input_tools,
+            &bridge,
+            &ce_ctx,
+        );
+        try testing.expect(bridge == null);
+        try testing.expect(ce_ctx == null);
+        try testing.expectEqual(@as(usize, 2), out.len);
+        try testing.expectEqualStrings("mcp__demo__list_items", out[1].name);
+    }
+
+    // Role `code` allows `code_exec` — must strip mcp__*, add code_exec, start bridge, write SDK.
+    {
+        var bridge: ?*mcp_bridge_mod.McpBridge = null;
+        var ce_ctx: ?*tools_mod.code_exec.CodeExecCtx = null;
+        const out = try setupMcpCodeMode(
+            a,
+            testing.allocator,
+            io,
+            &cfg,
+            role_mod.ToolSet.forRole(.code),
+            ws_root,
+            null,
+            &input_tools,
+            &bridge,
+            &ce_ctx,
+        );
+        defer if (bridge) |b| b.deinitSelf();
+
+        try testing.expect(bridge != null);
+        try testing.expect(ce_ctx != null);
+        try testing.expectEqual(@as(usize, 2), out.len);
+        try testing.expectEqualStrings("read", out[0].name);
+        try testing.expectEqualStrings("code_exec", out[1].name);
+
+        // Generated SDK must exist in <ws_root>/.franky/mcp_sdk/__init__.py.
+        const init_py = try std.fs.path.join(a, &.{ ws_root, ".franky", "mcp_sdk", "__init__.py" });
+        const contents = try std.Io.Dir.cwd().readFileAlloc(io, init_py, a, .limited(64 * 1024));
+        try testing.expect(std.mem.indexOf(u8, contents, "demo") != null);
+    }
 }
