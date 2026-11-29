@@ -160,6 +160,16 @@ Five layers guard against breaking changes when the module evolves independently
    shape are the public contract. Internal functions (shape validators,
    `validationError`) are not part of the contract.
 
+## Current status
+
+- **Done**: a2ui module extracted, published as v0.0.0, wired as franky dependency
+- **Done**: ~745 lines of duplicated validation code removed from `a2ui.zig` (30% reduction)
+- **Done**: local `lib/a2ui/` removed (module is now external)
+- **Done**: compatibility tests verify module and local copies agree
+- **PR pending**: [fr12k/franky-a2ui#1](https://github.com/fr12k/franky-a2ui/pull/1) adds `assets.zig` for embedded renderer files
+- **Next**: After PR merge + new release, replace `@embedFile` paths in `proxy.zig` to use `a2ui_mod.assets.renderer_js` etc., then remove `src/coding/modes/web/a2ui-renderer.js`, `a2ui.css`, `a2ui-presenter.js`
+- **Stays in franky**: `src/coding/modes/web/a2ui.html` (host adapter), `src/coding/modes/web/a2ui.js` (chat panel adapter), `test/web/a2ui-renderer.test.js` (integration test)
+
 ## Extraction steps
 
 1. Create the `a2ui-zig` repository with `build.zig`, `build.zig.zon`, and the

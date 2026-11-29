@@ -29,7 +29,7 @@ class Element {
 }
 
 global.window = {};
-const createRenderer = require("../../src/coding/modes/web/a2ui-renderer.js");
+const createRenderer = require("./a2ui-renderer.js");
 global.document = { createElement: tag => new Element(tag) };
 
 function setup(components, dataModel = {}, fireAction = () => {}) {
@@ -455,7 +455,7 @@ test("shared host slide sync initializes index, bounds selection, and updates co
   const surface = { querySelectorAll: selector => selector === ".a2-slide" ? slides : [] };
   const oldGet = document.getElementById;
   document.getElementById = id => id === "a2ui-slide-counter" ? counter : null;
-  const source = require("node:fs").readFileSync(require.resolve("../../src/coding/modes/web/a2ui-presenter.js"), "utf8");
+  const source = require("node:fs").readFileSync(require.resolve("./a2ui-presenter.js"), "utf8");
   const vm = require("node:vm");
   const hostWindow = {};
   const oldBody = document.body;

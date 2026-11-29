@@ -13,3 +13,6 @@ franky-box.db-wal
 sessions
 test_compile
 test_getsym
+# Renderer files copied from the a2ui dependency by build.zig
+test/web/a2ui-renderer.js
+test/web/a2ui-presenter.js

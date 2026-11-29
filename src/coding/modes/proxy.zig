@@ -102,13 +102,13 @@ const web_hx_sse_js = @embedFile("web/hx-sse.min.js");
 /// A2UI PoC renderer page — served at `/a2ui.html` only when the
 /// A2UI surface is enabled (`--a2ui` / `tools.a2ui.enabled`).
 const web_a2ui_html = @embedFile("web/a2ui.html");
-/// A2UI renderer module embedded into the main chat window (the
-/// `▦` panel). Always served — app.js feature-detects `--a2ui` via
-/// a HEAD probe on /a2ui.html before initializing it.
-const web_a2ui_renderer_js = @embedFile("web/a2ui-renderer.js");
-const web_a2ui_presenter_js = @embedFile("web/a2ui-presenter.js");
+/// A2UI renderer, presenter, and CSS — sourced from the franky-a2ui
+/// module dependency (v0.1.1+) via assets.zig @embedFile exports.
+/// The host adapters (a2ui.html, a2ui.js) remain franky-specific.
+const web_a2ui_renderer_js = a2ui_mod.assets.renderer_js;
+const web_a2ui_presenter_js = a2ui_mod.assets.presenter_js;
 const web_a2ui_js = @embedFile("web/a2ui.js");
-const web_a2ui_css = @embedFile("web/a2ui.css");
+const web_a2ui_css = a2ui_mod.assets.css;
 const a2ui_mod = franky.coding.a2ui;
 
 /// Compile-time patching of the embedded `index.html`: swaps the
