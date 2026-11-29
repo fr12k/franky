@@ -1,0 +1,132 @@
+/* Shared A2UI accessibility and responsive styles for both hosts. */
+.a2-button:focus-visible,
+.a2-field input:focus-visible,
+.a2-check input:focus-visible {
+outline: 2px solid var(--accent, currentColor);
+outline-offset: 2px;
+}
+.a2-field input:focus { outline: 2px solid var(--accent, currentColor); outline-offset: 2px; }
+.a2-check label { cursor: pointer; }
+@media (prefers-reduced-motion: reduce) {
+.a2ui-surface *, #a2ui-surface * { scroll-behavior: auto !important; animation-duration: 0.01ms !important; }
+}
+
+/* Host-controlled presentation mode, shared by standalone and chat hosts. */
+body.a2ui-presenter { overflow: hidden !important; }
+body.a2ui-presenter #layout,
+body.a2ui-presenter #main-pane { min-height: 100vh; min-height: 100dvh; }
+body.a2ui-presenter #surface,
+body.a2ui-presenter #a2ui-surface {
+width: 100%;
+max-width: none;
+height: calc(100vh - 64px);
+height: calc(100dvh - 64px);
+min-height: 0;
+flex: 1 1 auto;
+justify-content: flex-start;
+overflow-y: auto !important;
+overscroll-behavior-y: contain;
+-webkit-overflow-scrolling: touch;
+scrollbar-gutter: stable;
+padding: clamp(16px, 4vw, 64px);
+}
+body.a2ui-presenter #a2ui-surface { align-content: flex-start; }
+body.a2ui-presenter #main-pane > :not(#a2ui-panel),
+body.a2ui-presenter #layout > :not(#main-pane) { display: none !important; }
+body.a2ui-presenter #a2ui-panel:not([hidden]) {
+display: flex !important;
+position: fixed !important;
+inset: 0 !important;
+z-index: 10000 !important;
+width: 100vw !important;
+height: 100vh !important;
+max-width: none !important;
+max-height: none !important;
+border: 0 !important;
+background: var(--bg, #1e1f24) !important;
+}
+body.a2ui-presenter #a2ui-panel .dp-head { flex: 0 0 auto; }
+body.a2ui-presenter .a2-column,
+body.a2ui-presenter .a2-column > .a2-card,
+body.a2ui-presenter .a2-card-box { max-width: 100%; }
+:fullscreen body.a2ui-presenter { background: var(--bg, #1e1f24); color: var(--fg, inherit); }
+
+/* Shared DataTable styles for the standalone surface and chat panel. */
+.a2-datatable-scroll {
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+.a2-datatable-scroll:focus-visible {
+  outline: 2px solid var(--accent, currentColor);
+  outline-offset: 2px;
+}
+.a2-datatable {
+  width: 100%;
+  border-collapse: collapse;
+  color: inherit;
+  font: inherit;
+}
+.a2-datatable caption {
+  padding: 0 0 8px;
+  text-align: start;
+  font-weight: 600;
+}
+.a2-datatable th,
+.a2-datatable td {
+  padding: 6px 10px;
+  border: 1px solid var(--border, currentColor);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+.a2-datatable .a2-datatable-align-start { text-align: start; }
+.a2-datatable .a2-datatable-align-center { text-align: center; }
+.a2-datatable .a2-datatable-align-end { text-align: end; }
+.a2-datatable-empty p { margin: 0; }
+.a2-datatable-empty .a2-datatable-empty-caption { font-weight: 600; margin-bottom: 8px; }
+
+.a2-badge {
+  align-self: flex-start;
+  display: inline-block;
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--a2-badge-border, currentColor);
+  border-radius: 12px;
+  color: inherit;
+  font-size: 0.875em;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.a2-badge-info { --a2-badge-border: #4489d4; }
+.a2-badge-success { --a2-badge-border: #34894d; }
+.a2-badge-warning { --a2-badge-border: #b97811; }
+.a2-badge-error { --a2-badge-border: #d75252; }
+
+.a2-progress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 12px;
+  max-width: 100%;
+}
+.a2-progress-label { overflow-wrap: anywhere; }
+.a2-progress progress {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  width: 100%;
+  accent-color: var(--accent, currentColor);
+}
+.a2-progress-value { font-variant-numeric: tabular-nums; }
+
+.a2-alert {
+  padding: 8px 12px;
+  border-left: 4px solid var(--a2-alert-border, #4489d4);
+  border-radius: 4px;
+  background: var(--a2-alert-bg, color-mix(in srgb, var(--a2-alert-border, #4489d4) 8%, transparent));
+  overflow-wrap: anywhere;
+}
+.a2-alert-info { --a2-alert-border: #4489d4; }
+.a2-alert-success { --a2-alert-border: #34894d; }
+.a2-alert-warning { --a2-alert-border: #b97811; }
+.a2-alert-error { --a2-alert-border: #d75252; }
