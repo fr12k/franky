@@ -296,11 +296,18 @@ fn buildArgv(
             try out.appendSlice(aa, &.{
                 "bwrap",
                 "--unshare-net",
-                "--ro-bind", "/", "/",
-                "--bind", ctx.workspace_root, ctx.workspace_root,
-                "--dev", "/dev",
-                "--proc", "/proc",
-                "--tmpfs", "/tmp",
+                "--ro-bind",
+                "/",
+                "/",
+                "--bind",
+                ctx.workspace_root,
+                ctx.workspace_root,
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
             });
             // The bridge socket is created by the host process before bwrap
             // starts. Bind its parent directory into the sandbox so Python can
@@ -511,8 +518,6 @@ test "code_exec: rejects empty code" {
     defer res.deinit(gpa);
     try testing.expect(res.is_error);
 }
-
-
 
 test "code_exec: bridge token + socket are injected into the env" {
     var threaded = test_h.threadedIo();

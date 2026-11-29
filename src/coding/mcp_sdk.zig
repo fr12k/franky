@@ -172,24 +172,26 @@ pub const runtime_py: []const u8 =
 fn renderReadme(allocator: std.mem.Allocator, servers: []const []const u8) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.appendSlice(allocator,
+    try buf.appendSlice(
+        allocator,
         "# Generated franky MCP SDK\n\n" ++
-        "Import generated server modules as members of the `mcp_sdk` package from `code_exec`:\n\n" ++
-        "```python\nfrom mcp_sdk import ",
+            "Import generated server modules as members of the `mcp_sdk` package from `code_exec`:\n\n" ++
+            "```python\nfrom mcp_sdk import ",
     );
     for (servers, 0..) |server, i| {
         if (i > 0) try buf.appendSlice(allocator, ", ");
         try buf.appendSlice(allocator, server);
     }
-    try buf.appendSlice(allocator,
+    try buf.appendSlice(
+        allocator,
         "\n\n# Read the module for available function names and argument signatures.\n" ++
-        "result = mcp_server.some_tool(...)\n" ++
-        "print(result)\n```\n\n" ++
-        "Replace `mcp_server.some_tool(...)` with an actual generated wrapper.\n" ++
-        "Do not use `import server_name` or relative imports in the scratch script.\n" ++
-        "Tool results follow the server schema: print/inspect a result before assuming\n" ++
-        "it is a dictionary or has particular keys. Combine the workflow in one\n" ++
-        "`code_exec` call when possible.\n",
+            "result = mcp_server.some_tool(...)\n" ++
+            "print(result)\n```\n\n" ++
+            "Replace `mcp_server.some_tool(...)` with an actual generated wrapper.\n" ++
+            "Do not use `import server_name` or relative imports in the scratch script.\n" ++
+            "Tool results follow the server schema: print/inspect a result before assuming\n" ++
+            "it is a dictionary or has particular keys. Combine the workflow in one\n" ++
+            "`code_exec` call when possible.\n",
     );
     return buf.toOwnedSlice(allocator);
 }
@@ -384,10 +386,11 @@ fn isIdentPart(c: u8) bool {
 
 fn isKeyword(s: []const u8) bool {
     const kws = [_][]const u8{
-        "def", "class", "return", "import", "from", "pass", "None",
-        "True", "False", "and", "or", "not", "in", "is", "if", "else",
-        "elif", "for", "while", "with", "as", "lambda", "global", "nonlocal",
-        "raise", "try", "except", "finally", "yield", "async", "await",
+        "def",    "class",  "return",   "import", "from",  "pass",   "None",
+        "True",   "False",  "and",      "or",     "not",   "in",     "is",
+        "if",     "else",   "elif",     "for",    "while", "with",   "as",
+        "lambda", "global", "nonlocal", "raise",  "try",   "except", "finally",
+        "yield",  "async",  "await",
     };
     for (kws) |k| if (std.mem.eql(u8, s, k)) return true;
     return false;

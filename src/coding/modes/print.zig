@@ -809,14 +809,10 @@ pub fn resolveTimeoutsFromMap(
     var t: ai.registry.Timeouts = .{};
     if (isLoopbackBaseUrl(cfg.base_url)) t.first_byte_ms = 600_000;
 
-    if (cfg.connect_timeout_ms) |v| t.connect_ms = v
-    else if (parseEnvMapU32(environ_map, "FRANKY_CONNECT_TIMEOUT_MS")) |v| t.connect_ms = v;
-    if (cfg.upload_timeout_ms) |v| t.upload_ms = v
-    else if (parseEnvMapU32(environ_map, "FRANKY_UPLOAD_TIMEOUT_MS")) |v| t.upload_ms = v;
-    if (cfg.first_byte_timeout_ms) |v| t.first_byte_ms = v
-    else if (parseEnvMapU32(environ_map, "FRANKY_FIRST_BYTE_TIMEOUT_MS")) |v| t.first_byte_ms = v;
-    if (cfg.event_gap_timeout_ms) |v| t.event_gap_ms = v
-    else if (parseEnvMapU32(environ_map, "FRANKY_EVENT_GAP_TIMEOUT_MS")) |v| t.event_gap_ms = v;
+    if (cfg.connect_timeout_ms) |v| t.connect_ms = v else if (parseEnvMapU32(environ_map, "FRANKY_CONNECT_TIMEOUT_MS")) |v| t.connect_ms = v;
+    if (cfg.upload_timeout_ms) |v| t.upload_ms = v else if (parseEnvMapU32(environ_map, "FRANKY_UPLOAD_TIMEOUT_MS")) |v| t.upload_ms = v;
+    if (cfg.first_byte_timeout_ms) |v| t.first_byte_ms = v else if (parseEnvMapU32(environ_map, "FRANKY_FIRST_BYTE_TIMEOUT_MS")) |v| t.first_byte_ms = v;
+    if (cfg.event_gap_timeout_ms) |v| t.event_gap_ms = v else if (parseEnvMapU32(environ_map, "FRANKY_EVENT_GAP_TIMEOUT_MS")) |v| t.event_gap_ms = v;
     return t;
 }
 
@@ -1097,7 +1093,6 @@ pub fn applyPermissionsSettingsOverlay(
         try store.addBareEntry(fp, .deny, true);
     }
 }
-
 
 /// v1.19.0 — settings-layer default for `--prompts`. CLI flag
 /// always wins. Returns `true` when prompts should be enabled
@@ -1617,7 +1612,6 @@ pub fn buildSystemPromptIo(
     }
     defer if (hint_owned) allocator.free(with_hint);
 
-
     // AGENTS.md / CLAUDE.md instructions block (v2.30 design doc).
     // Scanned from workspace at startup; injected after subagent hint,
     // before skills. Skipped when --no-standards suppresses the scan.
@@ -1756,11 +1750,11 @@ pub fn buildSystemPromptIo(
         with_compression = try std.fmt.allocPrint(
             allocator,
             "{s}\n\n## Compression\n\n" ++
-            "When tool output contains `<<<ccr:<hash> N_rows_offloaded>>>` markers, " ++
-            "the original content was compressed to save context. You can retrieve " ++
-            "the full original content by calling the `ccr_retrieve` tool with the " ++
-            "hash key. Do NOT guess or hallucinate the content behind a marker — " ++
-            "always use the retrieval tool if you need details.\n",
+                "When tool output contains `<<<ccr:<hash> N_rows_offloaded>>>` markers, " ++
+                "the original content was compressed to save context. You can retrieve " ++
+                "the full original content by calling the `ccr_retrieve` tool with the " ++
+                "hash key. Do NOT guess or hallucinate the content behind a marker — " ++
+                "always use the retrieval tool if you need details.\n",
             .{trimmed},
         );
         compression_owned = true;
@@ -1781,31 +1775,31 @@ pub fn buildSystemPromptIo(
         with_memory = try std.fmt.allocPrint(
             allocator,
             "{s}\n\n## Memory Tools\n\n" ++
-            "You have access to persistent memory that survives across sessions:\n\n" ++
-            "- **memory_search**: Search for relevant memories from previous sessions.\n" ++
-            "  Use this when you need to recall user preferences, past decisions, or\n" ++
-            "  facts established in earlier conversations. Pass a natural language\n" ++
-            "  query; results are ranked by relevance and include an [id: ...] field.\n\n" ++
-            "- **memory_save**: Save a fact, decision, preference, or instruction to\n" ++
-            "  persistent memory. Only save information that is:\n" ++
-            "  - Durable: not one-time or transient\n" ++
-            "  - Self-contained: makes sense without conversation context\n" ++
-            "  - User or AI centric: the subject is \"User\" or \"AI\"\n\n" ++
-            "- **memory_delete**: Delete a memory that is wrong, outdated, or superseded,\n" ++
-            "  by the [id: ...] from memory_search. Deletion is soft: the memory stops\n" ++
-            "  appearing in search and recall but can be recovered. Never delete\n" ++
-            "  a memory just because it is currently not relevant — stale memories are\n" ++
-            "  the problem, not topical ones.\n\n" ++
-            "- **memory_list**: List existing memories (metadata only: scene_name,\n" ++
-            "  created_time, updated_time, metadata_json), newest first. Use this to\n" ++
-            "  browse what's already stored before saving duplicates or to audit which\n" ++
-            "  memories exist. Unlike memory_search, this does not rank by relevance.\n" ++
-            "  Default limit is 100; pass limit=0 to list ALL memories. Large listings\n" ++
-            "  are compressed automatically (use ccr_retrieve if you need the full text).\n\n" ++
-            "When you finish a task, consider whether anything worth remembering happened.\n" ++
-            "If so, save it with memory_save before calling finish_task. Likewise, if you\n" ++
-            "notice an existing memory is now wrong or superseded, delete it with\n" ++
-            "memory_delete.\n",
+                "You have access to persistent memory that survives across sessions:\n\n" ++
+                "- **memory_search**: Search for relevant memories from previous sessions.\n" ++
+                "  Use this when you need to recall user preferences, past decisions, or\n" ++
+                "  facts established in earlier conversations. Pass a natural language\n" ++
+                "  query; results are ranked by relevance and include an [id: ...] field.\n\n" ++
+                "- **memory_save**: Save a fact, decision, preference, or instruction to\n" ++
+                "  persistent memory. Only save information that is:\n" ++
+                "  - Durable: not one-time or transient\n" ++
+                "  - Self-contained: makes sense without conversation context\n" ++
+                "  - User or AI centric: the subject is \"User\" or \"AI\"\n\n" ++
+                "- **memory_delete**: Delete a memory that is wrong, outdated, or superseded,\n" ++
+                "  by the [id: ...] from memory_search. Deletion is soft: the memory stops\n" ++
+                "  appearing in search and recall but can be recovered. Never delete\n" ++
+                "  a memory just because it is currently not relevant — stale memories are\n" ++
+                "  the problem, not topical ones.\n\n" ++
+                "- **memory_list**: List existing memories (metadata only: scene_name,\n" ++
+                "  created_time, updated_time, metadata_json), newest first. Use this to\n" ++
+                "  browse what's already stored before saving duplicates or to audit which\n" ++
+                "  memories exist. Unlike memory_search, this does not rank by relevance.\n" ++
+                "  Default limit is 100; pass limit=0 to list ALL memories. Large listings\n" ++
+                "  are compressed automatically (use ccr_retrieve if you need the full text).\n\n" ++
+                "When you finish a task, consider whether anything worth remembering happened.\n" ++
+                "If so, save it with memory_save before calling finish_task. Likewise, if you\n" ++
+                "notice an existing memory is now wrong or superseded, delete it with\n" ++
+                "memory_delete.\n",
             .{trimmed},
         );
         memory_owned = true;
@@ -1840,15 +1834,15 @@ pub fn buildSystemPromptIo(
         with_code_mode = try std.fmt.allocPrint(
             allocator,
             "{s}\n\n## MCP Code Mode\n\n" ++
-            "External MCP tools are available as generated Python modules in `.franky/mcp_sdk/`.\n" ++
-            "Inspect `.franky/mcp_sdk/__init__.py` and the server module with `read` first.\n" ++
-            "Import them as a package, for example: `from mcp_sdk import briefcase` (replace\n" ++
-            "`briefcase` with a name exported by `__init__.py`). Do not use top-level imports\n" ++
-            "like `import briefcase` or relative imports in the scratch script.\n" ++
-            "Call `code_exec` once with the complete Python workflow; do not spend separate\n" ++
-            "tool turns just discovering imports or result shapes. Print/inspect the returned\n" ++
-            "value before assuming its type or keys, then aggregate and print a compact summary.\n" ++
-            "Only stdout returns to you. Direct network access is disabled.\n",
+                "External MCP tools are available as generated Python modules in `.franky/mcp_sdk/`.\n" ++
+                "Inspect `.franky/mcp_sdk/__init__.py` and the server module with `read` first.\n" ++
+                "Import them as a package, for example: `from mcp_sdk import briefcase` (replace\n" ++
+                "`briefcase` with a name exported by `__init__.py`). Do not use top-level imports\n" ++
+                "like `import briefcase` or relative imports in the scratch script.\n" ++
+                "Call `code_exec` once with the complete Python workflow; do not spend separate\n" ++
+                "tool turns just discovering imports or result shapes. Print/inspect the returned\n" ++
+                "value before assuming its type or keys, then aggregate and print a compact summary.\n" ++
+                "Only stdout returns to you. Direct network access is disabled.\n",
             .{trimmed},
         );
         code_mode_owned = true;
@@ -1907,7 +1901,8 @@ fn buildSubagentHint(
     const profile_list = profiles_mod.listProfileNamesCSV(allocator, ioref, environ_map) catch return try allocator.dupe(u8, "");
     defer allocator.free(profile_list);
     if (profile_list.len == 0) return try allocator.dupe(u8, "");
-    return try std.fmt.allocPrint(allocator,
+    return try std.fmt.allocPrint(
+        allocator,
         "You also have a `subagent` tool that spawns an isolated agent with its own model. Use it for parallel sub-tasks or when a different profile fits the work better — skip it for single tool calls. Profiles: {s}.",
         .{profile_list},
     );
@@ -2066,8 +2061,6 @@ fn parseRepoSpec(spec: []const u8, opts: *franky.coding.update.Options) bool {
     opts.repo_explicit = true;
     return true;
 }
-
-
 
 fn exitWithMessageErr(allocator: std.mem.Allocator, msg: []const u8, code: u8) noreturn {
     _ = allocator;
@@ -2345,8 +2338,10 @@ test "resolveTimeoutsFromMap: loopback base_url bumps first_byte to 10 min" {
 test "resolveTimeoutsFromMap: explicit flag still wins over loopback bump" {
     var cfg = try cli_mod.parse(testing.allocator, &.{
         "franky",
-        "--base-url",         "http://127.0.0.1:11434",
-        "--first-byte-timeout-ms", "120000",
+        "--base-url",
+        "http://127.0.0.1:11434",
+        "--first-byte-timeout-ms",
+        "120000",
     });
     defer cfg.deinit();
     var m = std.process.Environ.Map.init(testing.allocator);

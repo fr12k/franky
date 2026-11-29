@@ -1006,17 +1006,14 @@ fn initMemoryState(
     data_dir: []const u8,
 ) ?*memory_mod.MemoryState {
     const mem = arena_alloc.create(memory_mod.MemoryState) catch |err| {
-        ai.log.log(.warn, "memory", "alloc_failed",
-            "err={s} — memory disabled", .{@errorName(err)});
+        ai.log.log(.warn, "memory", "alloc_failed", "err={s} — memory disabled", .{@errorName(err)});
         return null;
     };
     mem.* = memory_mod.MemoryState.init(allocator, io, .{
         .db_path = db_path,
         .data_dir = data_dir,
     }) catch |err| {
-        ai.log.log(.warn, "memory", "store_init_failed",
-            "path={s} err={s} — memory disabled (degraded mode)",
-            .{ db_path, @errorName(err) });
+        ai.log.log(.warn, "memory", "store_init_failed", "path={s} err={s} — memory disabled (degraded mode)", .{ db_path, @errorName(err) });
         arena_alloc.destroy(mem);
         return null;
     };
@@ -1598,7 +1595,6 @@ pub fn resolve(
     errdefer if (memory_state) |ms| ms.deinit();
     errdefer if (memory_guardrail) |mg| a.destroy(mg);
 
-
     // ── Step 13: Subagent context ────────────────────────────────
     // Build the Ctx first, then wire in the tools that reference it.
     // `parent_session_dir` is late-bound by the mode after session init.
@@ -1945,7 +1941,12 @@ pub fn discoverMcpTools(
     var mcp_cancel: ai.stream.Cancel = .{};
     const mcp_client = try arena.create(mcp_mod.McpClient);
     const mcp_tools = mcp_mod.client.discoverTools(
-        arena, io, mcp_servers, environ_map, &mcp_cancel, mcp_client,
+        arena,
+        io,
+        mcp_servers,
+        environ_map,
+        &mcp_cancel,
+        mcp_client,
     ) catch |err| {
         ai.log.log(.err, "mcp", "discover", "discoverTools failed: {s}", .{@errorName(err)});
         return base_tools;
