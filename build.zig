@@ -186,8 +186,21 @@ pub fn build(b: *std.Build) void {
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
+    const test_web_step = b.step("test-web", "Run shared A2UI renderer tests with Node's built-in test runner");
+    // `dot` prints one character per test on success and full diagnostics
+    // for failures, keeping successful runs quiet without hiding failures.
+    const run_web_tests = b.addSystemCommand(&.{
+        "node",
+        "--test",
+        "--test-reporter=dot",
+        "--test-reporter-destination=stdout",
+        "test/web/a2ui-renderer.test.js",
+    });
+    test_web_step.dependOn(&run_web_tests.step);
+
     const test_step = b.step("test", "Run unit + integration tests");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_web_tests.step);
 
     // `zig build check-spec-anchors` — verify every §-anchor referenced
     // from source resolves to a heading in docs/spec/v{1,2}.md. Catches

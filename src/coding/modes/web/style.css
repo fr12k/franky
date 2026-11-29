@@ -2231,7 +2231,7 @@ border-radius: 6px;
 padding: 7px 10px;
 font-size: 14px;
 }
-#a2ui-surface .a2-field input:focus { outline: none; border-color: var(--accent); }
+#a2ui-surface .a2-field input:focus { border-color: var(--accent); }
 #a2ui-surface .a2-check { display: flex; flex-direction: row; gap: 8px; align-items: center; }
 #a2ui-surface .a2-check label { font-size: 13px; color: var(--text); }
 #a2ui-surface .a2-check input { accent-color: var(--accent); width: 16px; height: 16px; }

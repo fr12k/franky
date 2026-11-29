@@ -272,6 +272,49 @@ function highlightCodeBlocks(container) {
     const a2uiPanelEl    = document.getElementById('a2ui-panel');
     const a2uiPanelBtn   = document.getElementById('a2ui-panel-btn');
     const a2uiPanelClose = document.getElementById('a2ui-panel-close');
+    const a2uiPresenterToggle = document.getElementById('a2ui-presenter-toggle');
+    let a2uiPresenterFallback = false;
+    function syncA2uiPresenterState() {
+        const fullscreen = document.fullscreenElement === document.body;
+        const active = fullscreen || a2uiPresenterFallback;
+        document.body.classList.toggle('a2ui-presenter', active);
+        if (a2uiPresenterToggle) {
+            a2uiPresenterToggle.setAttribute('aria-pressed', String(active));
+            a2uiPresenterToggle.textContent = active ? 'Exit presentation' : 'Present';
+            a2uiPresenterToggle.setAttribute('aria-label', active ? 'Exit fullscreen presentation' : 'Enter fullscreen presentation');
+        }
+    }
+    if (a2uiPresenterToggle) {
+        a2uiPresenterToggle.addEventListener('click', async () => {
+            if (a2uiPanelEl && a2uiPanelEl.hidden) a2uiToggle();
+            if (a2uiPresenterFallback || document.fullscreenElement === document.body) {
+                a2uiPresenterFallback = false;
+                if (document.fullscreenElement === document.body && document.exitFullscreen) {
+                    try { await document.exitFullscreen(); } catch (_) {}
+                }
+                syncA2uiPresenterState();
+                return;
+            }
+            if (document.body.requestFullscreen) {
+                try {
+                    await document.body.requestFullscreen();
+                    syncA2uiPresenterState();
+                    return;
+                } catch (_) {
+                    // Fullscreen permission may be unavailable; use the in-page layout.
+                }
+            }
+            a2uiPresenterFallback = true;
+            syncA2uiPresenterState();
+        });
+        document.addEventListener('fullscreenchange', syncA2uiPresenterState);
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape' && a2uiPresenterFallback) {
+                a2uiPresenterFallback = false;
+                syncA2uiPresenterState();
+            }
+        });
+    }
     // v2.7 — subagent panel (right-side drawer)
     const subagentPanelEl      = document.getElementById('subagent-panel');
     const subagentPanelBody    = document.getElementById('subagent-panel-body');
@@ -1109,6 +1152,7 @@ function highlightCodeBlocks(container) {
             }
             console.debug('[a2ui] enabled — wiring surface panel');
             a2uiPanelBtn.hidden = false;
+            if (a2uiPresenterToggle) a2uiPresenterToggle.hidden = false;
             a2uiPanelBtn.addEventListener('click', a2uiToggle);
             if (a2uiPanelClose) a2uiPanelClose.addEventListener('click', a2uiClose);
             A2UI.init({

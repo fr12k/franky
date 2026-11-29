@@ -105,7 +105,10 @@ const web_a2ui_html = @embedFile("web/a2ui.html");
 /// A2UI renderer module embedded into the main chat window (the
 /// `▦` panel). Always served — app.js feature-detects `--a2ui` via
 /// a HEAD probe on /a2ui.html before initializing it.
+const web_a2ui_renderer_js = @embedFile("web/a2ui-renderer.js");
+const web_a2ui_presenter_js = @embedFile("web/a2ui-presenter.js");
 const web_a2ui_js = @embedFile("web/a2ui.js");
+const web_a2ui_css = @embedFile("web/a2ui.css");
 const a2ui_mod = franky.coding.a2ui;
 
 /// Compile-time patching of the embedded `index.html`: swaps the
@@ -2251,8 +2254,20 @@ fn handleConnection(arg: ConnArg) void {
             respondAsset(&stream, arg.io, web_app_js, "text/javascript; charset=utf-8");
             return;
         }
+        if (std.mem.eql(u8, req.path, "/a2ui-renderer.js")) {
+            respondAsset(&stream, arg.io, web_a2ui_renderer_js, "text/javascript; charset=utf-8");
+            return;
+        }
+        if (std.mem.eql(u8, req.path, "/a2ui-presenter.js")) {
+            respondAsset(&stream, arg.io, web_a2ui_presenter_js, "text/javascript; charset=utf-8");
+            return;
+        }
         if (std.mem.eql(u8, req.path, "/a2ui.js")) {
             respondAsset(&stream, arg.io, web_a2ui_js, "text/javascript; charset=utf-8");
+            return;
+        }
+        if (std.mem.eql(u8, req.path, "/a2ui.css")) {
+            respondAsset(&stream, arg.io, web_a2ui_css, "text/css; charset=utf-8");
             return;
         }
         if (std.mem.eql(u8, req.path, "/style.css")) {
@@ -2582,9 +2597,39 @@ fn respondA2uiAction(
         return;
     }
 
+    // Server-side staleness guard: require both identifiers and verify
+    // they refer to a present Button whose action.event.name matches.
+    // Reject stale/missing/mismatch with 409 before handling the
+    // action. This is NOT authorization and NOT anti-replay — a
+    // matching id + name can still be stale relative to a newer render
+    // the client hasn't applied yet.
+    const sid_v = action.object.get("surfaceId") orelse {
+        sse_mod.respondJson(stream, io, 400, "{\"ok\":false,\"error\":\"action.surfaceId is required\"}");
+        return;
+    };
+    const source_cid_v = action.object.get("sourceComponentId") orelse {
+        sse_mod.respondJson(stream, io, 400, "{\"ok\":false,\"error\":\"action.sourceComponentId is required\"}");
+        return;
+    };
+    if (sid_v != .string or sid_v.string.len == 0) {
+        sse_mod.respondJson(stream, io, 400, "{\"ok\":false,\"error\":\"action.surfaceId must be a non-empty string\"}");
+        return;
+    }
+    if (source_cid_v != .string or source_cid_v.string.len == 0) {
+        sse_mod.respondJson(stream, io, 400, "{\"ok\":false,\"error\":\"action.sourceComponentId must be a non-empty string\"}");
+        return;
+    }
+
     // §4.4 — `permission_decision` actions are consumed by the
-    // permission gate, not forwarded to the model.
+    // permission gate, not forwarded to the model. The guard runs
+    // WITHOUT run_mutex — the permission path takes resolve_mutex,
+    // and run_mutex is held by the worker thread waiting on the
+    // prompter, so taking run_mutex here would deadlock.
     if (std.mem.eql(u8, name_v.string, "permission_decision")) {
+        if (!session.a2ui_state.buttonActionMatches(sid_v.string, source_cid_v.string, name_v.string)) {
+            sse_mod.respondJson(stream, io, 409, "{\"ok\":false,\"error\":\"stale or unknown action: button absent or action name changed\"}");
+            return;
+        }
         if (a2uiHandlePermissionDecision(session, stream, io, allocator, action)) return;
         return; // unreachable today: the handler always responds
     }
@@ -2608,6 +2653,15 @@ fn respondA2uiAction(
 
     session.run_mutex.lockUncancelable(io);
     defer session.run_mutex.unlock(io);
+
+    // Validate the button after acquiring run_mutex so queued actions
+    // are checked against the surface state as observed after waiting
+    // for any in-flight turn (a prior turn may have replaced or
+    // removed the button while this request was queued).
+    if (!session.a2ui_state.buttonActionMatches(sid_v.string, source_cid_v.string, name_v.string)) {
+        sse_mod.respondJson(stream, io, 409, "{\"ok\":false,\"error\":\"stale or unknown action: button absent or action name changed\"}");
+        return;
+    }
 
     sse_mod.respondJson(stream, io, 200, "{\"ok\":true}");
     runOneTurn(session, allocator, io, text);
@@ -6464,8 +6518,22 @@ test "proxy: POST /a2ui/action permission_decision without a pending prompt retu
     try ts.initFor(gpa, io, &.{ "franky", "--a2ui" });
     defer ts.deinit();
 
+    // Seed a surface with a permission button so the staleness guard
+    // passes; the 409 must come from the permission gate (no
+    // in-flight prompt), not from the button guard.
+    const seed =
+        \\{"updateComponents":{"components":[
+        \\  {"id":"root","component":"Column","children":["perm_nope_deny"]},
+        \\  {"id":"perm_nope_deny","component":"Button","label":"Deny","action":{"event":{"name":"permission_decision","userMessage":"Deny","context":{"call_id":"nope","decision":"deny"}}}}
+        \\]}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, seed, .{});
+    defer parsed.deinit();
+    try testing.expect((try ts.session.a2ui_state.applyEnvelope(gpa, parsed.value)) == null);
+
     const body =
         \\{"version":"1.0","action":{"name":"permission_decision","surfaceId":"main",
+        \\ "sourceComponentId":"perm_nope_deny",
         \\ "context":{"call_id":"nope","decision":"deny","remember":false}}}
     ;
     const req = try std.fmt.allocPrint(
@@ -6479,6 +6547,241 @@ test "proxy: POST /a2ui/action permission_decision without a pending prompt retu
     defer resp.deinit(gpa);
     try runProxyHttpRequest(gpa, io, &setup, &ts.session, req, &resp);
     try testing.expect(std.mem.indexOf(u8, resp.items, "HTTP/1.1 409") != null);
+}
+
+test "proxy: POST /a2ui/action rejects a stale HTTP request after the button was replaced (409)" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var setup = bindLoopback(io) orelse return;
+    defer setup.server.deinit(io);
+
+    var ts: ProxyTestSession = undefined;
+    try ts.initFor(gpa, io, &.{ "franky", "--a2ui" });
+    defer ts.deinit();
+
+    // Seed a surface with a save button.
+    const seed =
+        \\{"updateComponents":{"components":[
+        \\  {"id":"root","component":"Column","children":["save_btn"]},
+        \\  {"id":"save_btn","component":"Button","label":"Save","action":{"event":{"name":"save_name","userMessage":"Saved"}}}
+        \\]}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, seed, .{});
+    defer parsed.deinit();
+    try testing.expect((try ts.session.a2ui_state.applyEnvelope(gpa, parsed.value)) == null);
+
+    // Replace the surface — old button id is gone.
+    const replace =
+        \\{"updateComponents":{"components":[
+        \\  {"id":"root","component":"Column","children":["submit_btn"]},
+        \\  {"id":"submit_btn","component":"Button","label":"Submit","action":{"event":{"name":"submit_form","userMessage":"Submitted"}}}
+        \\]}}
+    ;
+    var parsed_rep = try std.json.parseFromSlice(std.json.Value, gpa, replace, .{});
+    defer parsed_rep.deinit();
+    try testing.expect((try ts.session.a2ui_state.applyEnvelope(gpa, parsed_rep.value)) == null);
+
+    // Stale POST referencing the old button id.
+    const body =
+        \\{"version":"1.0","action":{"name":"save_name","surfaceId":"main",
+        \\ "sourceComponentId":"save_btn","userMessage":"Saved"}}
+    ;
+    const req = try std.fmt.allocPrint(
+        gpa,
+        "POST /a2ui/action HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+    defer gpa.free(req);
+
+    var resp: std.ArrayList(u8) = .empty;
+    defer resp.deinit(gpa);
+    try runProxyHttpRequest(gpa, io, &setup, &ts.session, req, &resp);
+    try testing.expect(std.mem.indexOf(u8, resp.items, "HTTP/1.1 409") != null);
+    try testing.expect(std.mem.indexOf(u8, resp.items, "stale or unknown action") != null);
+}
+
+test "proxy: POST /a2ui/action rejects a changed action name on the same button (409)" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var setup = bindLoopback(io) orelse return;
+    defer setup.server.deinit(io);
+
+    var ts: ProxyTestSession = undefined;
+    try ts.initFor(gpa, io, &.{ "franky", "--a2ui" });
+    defer ts.deinit();
+
+    const seed =
+        \\{"updateComponents":{"components":[
+        \\  {"id":"root","component":"Column","children":["btn"]},
+        \\  {"id":"btn","component":"Button","label":"Go","action":{"event":{"name":"do_thing","userMessage":"Doing"}}}
+        \\]}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, seed, .{});
+    defer parsed.deinit();
+    try testing.expect((try ts.session.a2ui_state.applyEnvelope(gpa, parsed.value)) == null);
+
+    // Same button id, different action name.
+    const changed =
+        \\{"updateComponents":{"components":[
+        \\  {"id":"btn","component":"Button","label":"Go","action":{"event":{"name":"do_other","userMessage":"Other"}}}
+        \\]}}
+    ;
+    var parsed_ch = try std.json.parseFromSlice(std.json.Value, gpa, changed, .{});
+    defer parsed_ch.deinit();
+    try testing.expect((try ts.session.a2ui_state.applyEnvelope(gpa, parsed_ch.value)) == null);
+
+    // POST the old action name.
+    const body =
+        \\{"version":"1.0","action":{"name":"do_thing","surfaceId":"main",
+        \\ "sourceComponentId":"btn","userMessage":"Doing"}}
+    ;
+    const req = try std.fmt.allocPrint(
+        gpa,
+        "POST /a2ui/action HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+    defer gpa.free(req);
+
+    var resp: std.ArrayList(u8) = .empty;
+    defer resp.deinit(gpa);
+    try runProxyHttpRequest(gpa, io, &setup, &ts.session, req, &resp);
+    try testing.expect(std.mem.indexOf(u8, resp.items, "HTTP/1.1 409") != null);
+    try testing.expect(std.mem.indexOf(u8, resp.items, "stale or unknown action") != null);
+}
+
+test "proxy: POST /a2ui/action rejects an action after surface deletion (409)" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var setup = bindLoopback(io) orelse return;
+    defer setup.server.deinit(io);
+
+    var ts: ProxyTestSession = undefined;
+    try ts.initFor(gpa, io, &.{ "franky", "--a2ui" });
+    defer ts.deinit();
+
+    const seed =
+        \\{"updateComponents":{"components":[
+        \\  {"id":"root","component":"Column","children":["btn"]},
+        \\  {"id":"btn","component":"Button","label":"Go","action":{"event":{"name":"do_thing","userMessage":"Doing"}}}
+        \\]}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, seed, .{});
+    defer parsed.deinit();
+    try testing.expect((try ts.session.a2ui_state.applyEnvelope(gpa, parsed.value)) == null);
+
+    // Delete the surface.
+    const del =
+        \\{"deleteSurface":{"surfaceId":"main"}}
+    ;
+    var parsed_del = try std.json.parseFromSlice(std.json.Value, gpa, del, .{});
+    defer parsed_del.deinit();
+    try testing.expect((try ts.session.a2ui_state.applyEnvelope(gpa, parsed_del.value)) == null);
+
+    const body =
+        \\{"version":"1.0","action":{"name":"do_thing","surfaceId":"main",
+        \\ "sourceComponentId":"btn","userMessage":"Doing"}}
+    ;
+    const req = try std.fmt.allocPrint(
+        gpa,
+        "POST /a2ui/action HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+    defer gpa.free(req);
+
+    var resp: std.ArrayList(u8) = .empty;
+    defer resp.deinit(gpa);
+    try runProxyHttpRequest(gpa, io, &setup, &ts.session, req, &resp);
+    try testing.expect(std.mem.indexOf(u8, resp.items, "HTTP/1.1 409") != null);
+    try testing.expect(std.mem.indexOf(u8, resp.items, "stale or unknown action") != null);
+}
+
+test "proxy: POST /a2ui/action valid permission_decision with matching button resolves the prompt" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var setup = bindLoopback(io) orelse return;
+    defer setup.server.deinit(io);
+
+    var ts: ProxyTestSession = undefined;
+    try ts.initFor(gpa, io, &.{ "franky", "--a2ui" });
+    defer ts.deinit();
+
+    // Seed the surface with a root so the injected card attaches.
+    const seed =
+        \\{"updateComponents":{"components":[
+        \\  {"id":"root","component":"Column","children":["t"]},
+        \\  {"id":"t","component":"Text","text":"hi"}
+        \\]}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, seed, .{});
+    defer parsed.deinit();
+    try testing.expect((try ts.session.a2ui_state.applyEnvelope(gpa, parsed.value)) == null);
+
+    // Wire a prompter + suspended worker like the permission resolve test.
+    var ch = try agent.loop.AgentChannel.initWithDrop(gpa, 8, at.AgentEvent.deinit, gpa);
+    defer ch.deinit();
+    const prompter = try gpa.create(permissions_mod.PermissionPrompter);
+    prompter.* = permissions_mod.PermissionPrompter.init(gpa, io, &ch);
+    ts.session.current_prompter = prompter;
+    defer ts.session.current_prompter = null;
+    var worker_joined = false;
+    defer if (!worker_joined) {
+        prompter.deinit();
+        gpa.destroy(prompter);
+    };
+
+    const Worker = struct {
+        result: ?permissions_mod.Resolution = null,
+        prompter: *permissions_mod.PermissionPrompter,
+
+        fn run(self: *@This()) void {
+            self.result = self.prompter.requestAndWait("bash", "c1", "{\"command\":\"git status\"}") catch null;
+        }
+    };
+    var worker = Worker{ .prompter = prompter };
+    const wt = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+
+    var ev = ch.next(io).?;
+    try testing.expect(ev == .tool_permission_request);
+    const req_ev = ev.tool_permission_request;
+    a2uiProjectPermissionRequest(&ts.session, gpa, req_ev);
+    ev.deinit(gpa);
+
+    // User clicks "Allow" — the button id is perm_c1_allow and the
+    // action name is permission_decision, matching the projected card.
+    const body =
+        \\{"version":"1.0","action":{"name":"permission_decision","surfaceId":"main",
+        \\ "sourceComponentId":"perm_c1_allow","timestamp":"2026-11-25T00:00:00Z",
+        \\ "context":{"call_id":"c1","decision":"allow","remember":true}}}
+    ;
+    const req = try std.fmt.allocPrint(
+        gpa,
+        "POST /a2ui/action HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+    defer gpa.free(req);
+
+    var resp: std.ArrayList(u8) = .empty;
+    defer resp.deinit(gpa);
+    try runProxyHttpRequest(gpa, io, &setup, &ts.session, req, &resp);
+    wt.join();
+    worker_joined = true;
+    prompter.deinit();
+    gpa.destroy(prompter);
+
+    try testing.expect(std.mem.indexOf(u8, resp.items, "HTTP/1.1 200") != null);
+    try testing.expectEqual(permissions_mod.Resolution.always_allow, worker.result.?);
 }
 
 test "proxy: A2UI tool-call projection — running card flips to done with result" {
@@ -6677,10 +6980,26 @@ test "proxy: GET /style.css serves the web UI stylesheet" {
     });
 }
 
+test "proxy: GET /a2ui.css serves the shared A2UI stylesheet" {
+    try runStaticAssetCase(.{
+        .request_path = "/a2ui.css",
+        .expect_substr = "Shared DataTable styles",
+        .expect_content_type = "text/css",
+    });
+}
+
 test "proxy: GET /a2ui.js serves the A2UI panel renderer" {
     try runStaticAssetCase(.{
         .request_path = "/a2ui.js",
         .expect_substr = "window.A2UI",
+        .expect_content_type = "text/javascript",
+    });
+}
+
+test "proxy: GET /a2ui-presenter.js serves shared slide synchronization" {
+    try runStaticAssetCase(.{
+        .request_path = "/a2ui-presenter.js",
+        .expect_substr = "window.syncA2uiSlides",
         .expect_content_type = "text/javascript",
     });
 }
