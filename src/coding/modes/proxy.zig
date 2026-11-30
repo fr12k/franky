@@ -7218,6 +7218,40 @@ test "proxy: GET /a2ui-presenter.js serves shared slide synchronization" {
     });
 }
 
+test "proxy: POST /a2ui/rpc returns 503 when bridge is not active" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var setup = bindLoopback(io) orelse return;
+    defer setup.server.deinit(io);
+
+    var ts: ProxyTestSession = undefined;
+    try ts.initFor(gpa, io, &.{ "franky", "--a2ui" });
+    defer ts.deinit();
+
+    // No bridge started -- mcp_bridge is null.
+    const body =
+        \\{"service":"svc1","handler":"echo","arguments":{"text":"hi"}}
+    ;
+    const req = try std.fmt.allocPrint(
+        gpa,
+        "POST /a2ui/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+    defer gpa.free(req);
+
+    var resp: std.ArrayList(u8) = .empty;
+    defer resp.deinit(gpa);
+    try runProxyHttpRequest(gpa, io, &setup, &ts.session, req, &resp);
+
+    try testing.expect(std.mem.indexOf(u8, resp.items, "503") != null);
+    try testing.expect(std.mem.indexOf(u8, resp.items, "sandbox bridge not available") != null);
+}
+
+
+
 test "proxy: HEAD is routed like GET (A2UI feature-detect probe)" {
     var threaded = test_h.threadedIo();
     defer threaded.deinit();

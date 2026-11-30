@@ -400,12 +400,15 @@ pub const McpBridge = struct {
         self.serveServiceConnection(io, stream) catch {};
 
         // Service disconnected — remove from registry.
+        // NOTE: do NOT close `svc.stream` here — the `serve` loop's
+        // `stream.close(io)` after `handleConnection` returns owns the
+        // fd. Clear the reference so the deinit path doesn't double-close.
         self.mutex.lockUncancelable(io);
         _ = self.services.remove(service_id);
         self.mutex.unlock(io);
         for (svc.handlers.items) |h| self.io_allocator.free(h);
         svc.handlers.deinit(self.io_allocator);
-        if (svc.stream) |*s| s.close(io);
+        svc.stream = null;
         self.io_allocator.free(svc.id);
         self.io_allocator.destroy(svc);
     }
@@ -802,3 +805,5 @@ test "stats aggregate across calls" {
     try testing.expectEqual(@as(u64, 1), s.errors);
     try testing.expectEqual(@as(u64, 340), s.bytes);
 }
+
+
