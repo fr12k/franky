@@ -55,7 +55,10 @@ pub fn tool(session: *a2ui_mod.Session) at.AgentTool {
             "dynamic props may bind with @path (server model) or @local (client-only model), including visible. " ++
             "Local model values are never sent to the agent unless explicitly included in an event context. " ++
             "Phase 5: @call function bindings (14 Basic Catalog functions), @checks validation arrays on checkable components, " ++
-            "@accessibility ARIA attributes, @metadata extensions, @catalogId overrides, template ChildLists, action.functionCall.",
+            "@accessibility ARIA attributes, @metadata extensions, @catalogId overrides, template ChildLists, action.functionCall. " ++
+            "v3.x sandbox RPC: action.functionCall with @call sandboxRpc posts to /a2ui/rpc (LLM-free backend call). " ++
+            "Args: {service, handler, arguments, targetDataPath}. The result is written to targetDataPath in the data model via SSE; " ++
+            "components bound via @path re-render automatically. Use after code_exec serve:true starts a Python service.",
         .parameters_json = parameters_json,
         .execution_mode = .sequential,
         .ctx = @ptrCast(session),
