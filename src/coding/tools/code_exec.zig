@@ -37,7 +37,9 @@ const default_timeout_ms: u64 = 30 * 1000;
 const parameters_json =
     \\{"type":"object","required":["code"],"properties":{
     \\  "code":{"type":"string","description":"Python 3 source to execute. MCP tools are importable from .franky/mcp_sdk/<server>.py; call them and print a compact summary. Direct network access is disabled."},
-    \\  "timeoutMs":{"type":"integer","description":"Max wall-clock runtime in milliseconds (default 30000)."}}}
+    \\  "timeoutMs":{"type":"integer","description":"Max wall-clock runtime in milliseconds (default 30000)."},
+    \\  "serve":{"type":"boolean","description":"If true, spawn the script as a long-lived sandbox RPC service instead of a one-shot execution. The script must import franky_ui_rpc, register handlers, and call runtime.serve(). Returns {service_id, handlers} instead of stdout."},
+    \\  "serviceId":{"type":"string","description":"Optional name for the service (default: auto-generated). Used as the service_id in sandboxRpc calls."}}}
 ;
 
 /// Session-wired context: the live bridge (socket path, token, child-pid
@@ -56,7 +58,8 @@ pub const CodeExecCtx = struct {
 pub fn toolWithCtx(ctx: *CodeExecCtx) at.AgentTool {
     return .{
         .name = "code_exec",
-        .description = "Run a Python 3 script in a network-isolated sandbox. MCP tools are available as Python modules under .franky/mcp_sdk/ (import via the modules listed in .franky/mcp_sdk/__init__.py); inspect them with read/grep first. Aggregate results in Python and print a compact summary — only stdout returns to you. Direct network access is blocked; MCP access goes through the local bridge.",
+        .description = "Run a Python 3 script in a network-isolated sandbox. MCP tools are available as Python modules under .franky/mcp_sdk/ (import via the modules listed in .franky/mcp_sdk/__init__.py); inspect them with read/grep first. Aggregate results in Python and print a compact summary — only stdout returns to you. Direct network access is blocked; MCP access goes through the local bridge. " ++
+            "With serve:true, the script becomes a long-lived RPC service: import franky_ui_rpc, register @handler functions, and call runtime.serve(). The tool returns {service_id, handlers} so you can render A2UI buttons that call those handlers via action.functionCall with @call sandboxRpc.",
         .parameters_json = parameters_json,
         .execution_mode = .sequential,
         .ctx = @ptrCast(ctx),
@@ -98,6 +101,16 @@ fn execute(
         else => default_timeout_ms,
     } else default_timeout_ms;
 
+    // v3.x — serve:true mode: spawn a long-lived sandbox RPC service.
+    const serve: bool = blk: {
+        if (root.object.get("serve")) |s| if (s == .bool) break :blk s.bool;
+        break :blk false;
+    };
+    const service_id: ?[]const u8 = blk: {
+        if (root.object.get("serviceId")) |s| if (s == .string and s.string.len > 0) break :blk s.string;
+        break :blk null;
+    };
+
     // Ensure the bridge listener is alive before creating any child resources.
     // This also catches stale socket paths before starting Python.
     if (!socketExists(io, ctx.bridge.socket_path)) {
@@ -133,6 +146,18 @@ fn execute(
     try env.put("FRANKY_MCP_TOKEN", ctx.bridge.token_hex);
     try env.put("FRANKY_MCP_SOCKET", ctx.bridge.socket_path);
     try env.put("TMPDIR", "/tmp");
+    // v3.x -- serve:true: mint the service_id once and pass it to the
+    // Python runtime via FRANKY_SERVICE_ID. Reused in serveMode.
+    const serve_sid: ?[]const u8 = blk: {
+        if (service_id) |s| break :blk try allocator.dupe(u8, s);
+        if (serve) {
+            var rand: [8]u8 = undefined;
+            try io.randomSecure(&rand);
+            break :blk try std.fmt.allocPrint(allocator, "svc-{x}", .{rand});
+        }
+        break :blk null;
+    };
+    if (serve_sid) |sid| try env.put("FRANKY_SERVICE_ID", sid);
     // Construct argv for the detected sandbox.
     const argv = try buildArgv(aa, sandbox, ctx, script_path);
 
@@ -162,6 +187,14 @@ fn execute(
         else => |e| return common.toolError(allocator, "code_exec_spawn_failed", @errorName(e)),
     };
     const child_pid = child.id orelse return common.toolError(allocator, "code_exec_spawn_failed", "spawned process has no PID");
+
+    // v3.x — serve:true: register the service, health-check via stdout,
+    // and return {service_id, handlers}. The child stays alive for the
+    // session; the bridge's killServices tears it down on deinit.
+    if (serve) {
+        return try serveMode(allocator, io, ctx, &child, child_pid, serve_sid, timeout_ms);
+    }
+
     defer terminateProcessGroup(&child, child_pid, io);
 
     const result = collectOutput(allocator, io, &child, timeout) catch |err| switch (err) {
@@ -173,6 +206,128 @@ fn execute(
     defer allocator.free(result.stderr);
 
     return try formatResult(allocator, ctx, result);
+}
+
+/// v3.x — serve:true mode. The child is a long-lived Python service that
+/// connects to the UDS bridge, sends `service_ready`, and loops on
+/// `rpc_call` frames. We do NOT wait for it to exit; instead we:
+///   1. Register the PID + service_id in the bridge.
+///   2. Health-check: read one line from stdout (the Python runtime prints
+///      `READY <service_id> <handler1>,<handler2>\n` after binding).
+///   3. Return `{service_id, handlers}` as JSON to the model.
+///
+/// The child's stdout/stderr pipes are closed after the health-check line —
+/// the service communicates solely over UDS from then on. The bridge's
+/// `killServices` tears down the process group on session end.
+fn serveMode(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    ctx: *CodeExecCtx,
+    child: *std.process.Child,
+    child_pid: std.posix.pid_t,
+    serve_sid: ?[]const u8,
+    timeout_ms: u64,
+) !at.ToolResult {
+    // The service_id was already minted in execute() and set as
+    // FRANKY_SERVICE_ID in the child env. Use it here.
+    const sid = serve_sid orelse return common.toolError(allocator, "serve_no_id", "internal error: serve_sid is null");
+    errdefer allocator.free(sid);
+
+    // Register the PID so the bridge can kill the process group on teardown.
+    // The service entry itself is created when the Python runtime sends
+    // `service_ready` over UDS; here we just record the PID.
+    ctx.bridge.registerServicePid(io, sid, child_pid);
+
+    // Health-check: read one line from stdout with a timeout.
+    // The Python runtime prints `READY <service_id> <handlers>\n`.
+    var mr_buf: std.Io.File.MultiReader.Buffer(1) = undefined;
+    var mr: std.Io.File.MultiReader = undefined;
+    mr.init(allocator, io, mr_buf.toStreams(), &.{child.stdout.?});
+    defer mr.deinit();
+    const out_r = mr.reader(0);
+
+    const deadline: std.Io.Timeout = .{ .duration = .{
+        .raw = std.Io.Duration.fromMilliseconds(@intCast(@min(timeout_ms, 10_000))),
+        .clock = .awake,
+    } };
+
+    // Fill until we have a newline or timeout.
+    while (mr.fill(64, deadline)) |_| {
+        if (std.mem.indexOfScalar(u8, out_r.buffered(), '\n') != null) break;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        error.Timeout => {
+            terminateProcessGroup(child, child_pid, io);
+            return common.toolError(allocator, "serve_timeout", "service did not print READY line within 10s; check that the script calls runtime.serve()");
+        },
+        else => |e| {
+            terminateProcessGroup(child, child_pid, io);
+            return common.toolError(allocator, "serve_health_check_failed", @errorName(e));
+        },
+    }
+
+    const stdout_bytes = out_r.buffered();
+    const nl_idx = std.mem.indexOfScalar(u8, stdout_bytes, '\n') orelse stdout_bytes.len;
+    const ready_line = std.mem.trim(u8, stdout_bytes[0..nl_idx], " \t\r\n");
+
+    // Also capture any stderr for diagnostics.
+    _ = mr.fill(64, .none) catch {};
+    try mr.checkAnyError();
+    const stderr_slice = mr.toOwnedSlice(1) catch "";
+    defer if (stderr_slice.len > 0) allocator.free(stderr_slice);
+
+    // If no READY line was received, the script failed before serving.
+    if (!std.mem.startsWith(u8, ready_line, "READY")) {
+        const msg = try std.fmt.allocPrint(allocator, "service did not print a READY line; got: {s}\n{s}", .{ ready_line, stderr_slice });
+        defer allocator.free(msg);
+        terminateProcessGroup(child, child_pid, io);
+        return common.toolError(allocator, "serve_no_ready", msg);
+    }
+
+    // Parse the READY line: `READY <service_id> <handler1>,<handler2>`.
+    var handlers: std.ArrayList(u8) = .empty;
+    defer handlers.deinit(allocator);
+    if (std.mem.startsWith(u8, ready_line, "READY ")) {
+        const rest = ready_line["READY ".len..];
+        // <service_id> <handlers>
+        if (std.mem.indexOfScalar(u8, rest, ' ')) |sp| {
+            const parsed_handlers = rest[sp + 1 ..];
+            try handlers.appendSlice(allocator, parsed_handlers);
+        }
+    }
+
+    // Build the handlers JSON array from the comma-separated list.
+    var handlers_json: std.ArrayList(u8) = .empty;
+    defer handlers_json.deinit(allocator);
+    try handlers_json.append(allocator, '[');
+    if (handlers.items.len > 0) {
+        var it = std.mem.splitScalar(u8, handlers.items, ',');
+        var first = true;
+        while (it.next()) |h| {
+            const trimmed = std.mem.trim(u8, h, " \t");
+            if (trimmed.len == 0) continue;
+            if (!first) try handlers_json.append(allocator, ',');
+            first = false;
+            try handlers_json.append(allocator, '"');
+            try handlers_json.appendSlice(allocator, trimmed);
+            try handlers_json.append(allocator, '"');
+        }
+    }
+    try handlers_json.append(allocator, ']');
+
+    // Close the child's stdout/stderr pipes — the service communicates
+    // solely over UDS from now on. We do NOT call child.wait or kill;
+    // the process stays alive for the session.
+    if (child.stdout) |*s| s.close(io);
+    if (child.stderr) |*s| s.close(io);
+    child.stdout = null;
+    child.stderr = null;
+
+    // Return {service_id, handlers} as the tool result.
+    const text = try std.fmt.allocPrint(allocator, "{{\"service_id\":\"{s}\",\"handlers\":{s}}}", .{ sid, handlers_json.items });
+    const arr = try allocator.alloc(ai.types.ContentBlock, 1);
+    arr[0] = .{ .text = .{ .text = text } };
+    return .{ .content = arr };
 }
 
 /// Terminate the complete sandbox process group, then reap the direct child.
