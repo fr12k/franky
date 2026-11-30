@@ -48,7 +48,10 @@ pub fn tool(session: *a2ui_mod.Session) at.AgentTool {
             "Use for forms, cards, dashboards — anything a visual layout communicates better " ++
             "than prose. Always send the complete component list for the part of the UI " ++
             "you manage in updateComponents. Catalog: Column, Row, Text, Button, TextField, " ++
-            "CheckBox, Card.",
+            "CheckBox, Card, ToolCall, CodeBlock, Diff, ThinkingBlock, StreamingText, " ++
+            "DataTable, Badge, Progress, Alert. Buttons support local setPath/increment actions under /local; " ++
+            "dynamic props may bind with @path (server model) or @local (client-only model), including visible. " ++
+            "Local model values are never sent to the agent unless explicitly included in an event context.",
         .parameters_json = parameters_json,
         .execution_mode = .sequential,
         .ctx = @ptrCast(session),
@@ -157,6 +160,15 @@ test "a2ui_render: validation failure returns spec-format tool error" {
     try testing.expect(result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.content[0].text.text, "VALIDATION_FAILED") != null);
     try testing.expect(std.mem.indexOf(u8, result.content[0].text.text, "message 0 failed validation") != null);
+}
+
+test "a2ui_render: tool description advertises the complete renderer catalog" {
+    var session = a2ui_mod.Session.init(testing.allocator, undefined);
+    defer session.deinit();
+    const t = tool(&session);
+    for ([_][]const u8{ "DataTable", "Badge", "Progress", "Alert", "StreamingText", "ThinkingBlock", "local setPath/increment", "@local", "visible", "never sent to the agent" }) |component| {
+        try testing.expect(std.mem.indexOf(u8, t.description, component) != null);
+    }
 }
 
 test "a2ui_render: missing messages array is invalid_args" {

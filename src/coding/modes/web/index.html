@@ -6,6 +6,7 @@
     <title>franky</title>
     <link rel="stylesheet" href="/style.css">
     <link rel="stylesheet" href="/prism-tomorrow.css">
+    <link rel="stylesheet" href="/a2ui.css">
     <script src="/htmx.min.js"></script>
     <script src="/hx-sse.min.js"></script>
 </head>
@@ -102,6 +103,8 @@ build: __FRANKY_DATE__">v__FRANKY_VERSION__</span>
         <aside id="a2ui-panel" aria-label="A2UI surface" hidden>
             <div class="dp-head">
                 <span class="dp-title">A2UI surface <code>main</code></span>
+                <span id="a2ui-slide-counter" aria-live="polite"></span>
+                <button id="a2ui-presenter-toggle" type="button" aria-pressed="false" aria-label="Enter fullscreen presentation" hidden>Present</button>
                 <button id="a2ui-panel-close" type="button" aria-label="Close A2UI panel">×</button>
             </div>
             <div id="a2ui-surface" class="a2ui-surface"></div>
@@ -139,6 +142,8 @@ build: __FRANKY_DATE__">v__FRANKY_VERSION__</span>
         </div>
     </div>
     <script src="/prism.js"></script>
+    <script src="/a2ui-renderer.js"></script>
+    <script src="/a2ui-presenter.js"></script>
     <script src="/a2ui.js"></script>
     <script src="/app.js"></script>
 </body>

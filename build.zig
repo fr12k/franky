@@ -56,6 +56,13 @@ pub fn build(b: *std.Build) void {
         regex_pathological,
     );
 
+    // ── a2ui dependency (standalone catalog + validator + renderer) ──
+    const a2ui_dep = b.dependency("a2ui", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const a2ui_module = a2ui_dep.module("a2ui");
+
     // ── zompress dependency ────────────────────────────────────────
     const zompress_dep = b.dependency("zompress", .{
         .target = target,
@@ -90,6 +97,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    franky_module.addImport("a2ui", a2ui_module);
     franky_module.addOptions("build_options", franky_options);
     franky_module.addImport("zompress", zompress_module);
     franky_module.addImport("agent_memory", am_module);
@@ -171,6 +179,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    test_module.addImport("a2ui", a2ui_module);
     test_module.addOptions("build_options", test_options);
     test_module.addImport("zompress", zompress_module);
     test_module.addImport("agent_memory", am_module);
@@ -186,8 +195,35 @@ pub fn build(b: *std.Build) void {
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
+    const test_web_step = b.step("test-web", "Run shared A2UI renderer tests with Node's built-in test runner");
+    // `dot` prints one character per test on success and full diagnostics
+    // for failures, keeping successful runs quiet without hiding failures.
+    // The renderer JS/CSS/presenter are sourced from the a2ui module
+    // dependency; copy them next to the test file so Node can require
+    // them without hardcoding the zig-pkg hash directory.
+    // Copy renderer JS and presenter JS from the a2ui dependency next to
+    // the test file so Node can require them without hardcoding
+    // the zig-pkg hash directory.
+    const copy_renderer = b.addSystemCommand(&.{ "cp", "-f" });
+    copy_renderer.addFileArg(a2ui_dep.path("src/renderer/a2ui-renderer.js"));
+    copy_renderer.addArg("test/web/a2ui-renderer.js");
+    const copy_presenter = b.addSystemCommand(&.{ "cp", "-f" });
+    copy_presenter.addFileArg(a2ui_dep.path("src/renderer/a2ui-presenter.js"));
+    copy_presenter.addArg("test/web/a2ui-presenter.js");
+    const run_web_tests = b.addSystemCommand(&.{
+        "node",
+        "--test",
+        "--test-reporter=dot",
+        "--test-reporter-destination=stdout",
+        "test/web/a2ui-renderer.test.js",
+    });
+    run_web_tests.step.dependOn(&copy_renderer.step);
+    run_web_tests.step.dependOn(&copy_presenter.step);
+    test_web_step.dependOn(&run_web_tests.step);
+
     const test_step = b.step("test", "Run unit + integration tests");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_web_tests.step);
 
     // `zig build check-spec-anchors` — verify every §-anchor referenced
     // from source resolves to a heading in docs/spec/v{1,2}.md. Catches

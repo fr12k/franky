@@ -1,6 +1,6 @@
 # A2UI support in franky proxy web mode — implementation plan
 
-Status: **PoC implemented** (2026-07). Plan below kept for context; see §8 for what actually shipped.
+Status: **Franky-specific subset implemented; not v1.0 wire-interoperable** (2026-11). This document preserves the original design exploration and shipped-history notes, not a current work queue. The current protocol compatibility matrix, source-audit caveats, and separate conformance decision gate are in `docs/design/a2ui-next-steps-plan.md`.
 
 ## 1. A2UI v1.0 in a nutshell
 
@@ -79,7 +79,9 @@ an A2UI renderer client.
 
 Plan assumes **A, structured so it can evolve into B**.
 
-## 4. Work items
+## 4. Historical work items (not the current implementation plan)
+
+The items below capture the pre-PoC architecture exploration. Do not execute them as a checklist: most were superseded by the implementation in §8, while protocol interoperability is explicitly deferred pending a project decision. Use `docs/design/a2ui-next-steps-plan.md` for active priorities.
 
 ### 4.1 A2UI protocol module (`src/coding/a2ui/`)
 
@@ -119,26 +121,17 @@ The core design work. Initial mapping:
 - Slash commands: agent actions from a command-palette component, or keep
   `POST /command` as-is.
 
-### 4.5 Transport endpoint (`proxy.zig` additions)
+### 4.5 Transport endpoint (implemented; historical design item)
 
-- `GET /a2ui/events`: SSE with JSONL A2UI envelopes in `data:` frames. Reuse
-  `sse.zig` fan-out + replay ring so reloads rehydrate.
-- Later: implement the **AG-UI binding** for interop with the off-the-shelf A2UI
-  ecosystem (CopilotKit playground, A2UI Composer).
+`GET /a2ui/events` uses Franky's SSE fan-out and replay ring. This endpoint carries Franky-supported A2UI-like messages; it does not make the implementation wire-interoperable with official clients. AG-UI integration is out of current scope (see the compatibility matrix).
 
-### 4.6 Client renderer
+### 4.6 Client renderer (resolved)
 
-- **6a (fast):** embed the official A2UI Lit/web-components renderer like the current
-  `htmx.min.js` assets; surfaces mount in a container div; existing chat panel
-  coexists during migration.
-- **6b (full control):** bespoke minimal JS renderer (basic catalog + 3–5
-  franky-specific components). Zero dependency, sized to franky; much more work.
+Franky selected option 6b: a bespoke shared vanilla-JS renderer used by both the standalone A2UI host and the chat panel. The official Lit renderer (6a) was not adopted; interoperability is not implied.
 
-### 4.7 Custom franky catalog (likely needed)
+### 4.7 Custom Franky catalog (implemented; intentionally bespoke)
 
-Basic catalog lacks `CodeBlock`, `Diff`, `ToolCall`, `ThinkingBlock`. Define
-`franky_catalog.json` extending basic, following catalog rules (`ComponentId` /
-`ChildList` refs, `allowedParents` / `allowedChildren`).
+The renderer and server maintain a closed Franky component catalog including custom `ToolCall`, `CodeBlock`, `Diff`, `ThinkingBlock`, `StreamingText`, `DataTable`, `Badge`, and `Progress`. There is no official Basic Catalog extension document or SDK catalog-mixing support. Reconsider catalog schema artifacts only if useful for Franky maintenance or if the separate wire-interoperability goal is approved.
 
 ### 4.8 Security & scope notes
 
@@ -180,15 +173,13 @@ Consequence for franky — two distinct paths:
   reliable MVP. UI is generative from the client's view but hard-coded agent-side.
 - **True generative UI (endgame):** the model itself emits A2UI ("show a form to
   configure X", custom dashboards). Requires:
-  1. Inject franky catalog JSON + `instructions` + examples into the system prompt
-     — conditionally: only in proxy mode, and only when the renderer advertised
-     `supportedCatalogIds`.
-  2. Validation step in franky before forwarding model output to `/a2ui/events`,
-     feeding the spec's standard `error` message back into the conversation.
-  3. Optionally an `emit_ui` tool (envelope schema as input schema) for
-     API-enforced structure instead of free generation.
+  1. The opt-in Franky `a2ui_render` tool and its custom system-prompt catalog.
+  2. Franky envelope/component validation before SSE broadcast; failures are
+     returned as tool errors for correction (Franky format, not full spec errors).
+  3. A separate conformance phase would be required to negotiate official catalog
+     IDs, validate against official schemas, and use standardized error feedback.
 
-## 5. Effort estimate
+## 5. Historical effort estimate (superseded)
 
 | Item | Size |
 |---|---|
@@ -206,18 +197,13 @@ permission form): ~2 weeks.
 **Full parity** with current web UI (tool cards, diffs, transcript rehydrate, slash
 palette, cost display): ~4–6 weeks.
 
-## 6. Suggested sequencing
+## 6. Historical suggested sequencing (superseded)
 
-1. 4.1 + 4.5 skeleton: emit a hard-coded `createSurface` + static form; render it
-   with the official renderer (proves transport + renderer choice end-to-end).
-2. 4.2 + 4.3 for the text-streaming path (prompt → streamed message).
-3. 4.4 actions incl. permission bridge (closes the interactive loop).
-4. 4.7 custom catalog for tool/diff cards; migrate remaining UI features.
-5. (Optional, post-MVP) True generative UI per §4.9: conditional catalog
-   injection into the system prompt, output validation with `error` feedback loop,
-   optional `emit_ui` tool.
+1. Original proposal: 4.1 + 4.5 skeleton with a static form and official renderer. Resolved in favor of the bespoke shared Franky renderer; this was not the shipped sequence.
+2. The shipped rounds are recorded in §8.1–8.7 and include session state, proxy actions, streaming, host projections, and the opt-in `a2ui_render` tool.
+3. External SDK interoperability is a separate, unapproved scope decision; see the compatibility matrix and conformance gate in the next-steps plan.
 
-## 8. PoC — what shipped
+## 8. Implementation history — what shipped
 
 Flag + settings gated, **off by default**: `--a2ui` / `--no-a2ui` CLI flags,
 `tools.a2ui.enabled` in settings.json. Files:
@@ -379,23 +365,13 @@ replay ring, no `emit_ui` tool, no AG-UI binding (§7.1).
 - AG-UI binding (§7.1) is **decided against** — franky is its own
   renderer; external-client interop is out of scope.
 
-Remaining scope cuts after round 7: no `emit_ui` tool. The §7 open
-questions are now all resolved (7.1 no AG-UI; 7.2 StreamingText; 7.3
-bespoke renderer; 7.4 golden-fixture validation; 7.5 generative UI via
-the `a2ui_render` tool).
+Remaining scope cuts after round 7: no `emit_ui` tool. The original §7 decisions are recorded below as historical context; the current v1.0 compatibility status and any conformance decision live in the next-steps plan.
 
-## 7. Open questions (resolve before execution)
+## 7. Historical decisions and open questions (superseded)
 
-1. Goal = **interoperability** (external A2UI clients connect to franky) or
-   **replacing franky's web UI** with generative UI? Decides A vs B and whether the
-   AG-UI binding matters.
-2. Streaming text via per-delta `updateDataModel` is chattier than current SSE text
-   deltas — acceptable, or add a franky-catalog `StreamingText` component with
-   append semantics?
-3. Renderer choice: official Lit components vs. bespoke minimal JS renderer?
-4. JSON-Schema validation in Zig: acceptable dependency, or validate only against
-   golden fixtures in tests?
-5. Translator-only (model never sees A2UI) vs. true generative UI (model emits
-   A2UI per §4.9)? The translator MVP doesn't foreclose either, but the prompt
-   token cost of catalog injection and the validation-feedback loop design depend
-   on the answer.
+These questions were written during the initial design and have since been resolved or deferred. The current interoperability decision gate is documented in `docs/design/a2ui-next-steps-plan.md`.
+1. Original goal question: **AG-UI/external interoperability is out of scope**. Franky retains its own renderer and web UI; the compatibility matrix in the next-steps plan records the current Franky subset and future conformance decision.
+2. Resolved: Franky added the custom `StreamingText` component and `appendDataModel` extension.
+3. Resolved: Franky uses its bespoke shared vanilla-JS renderer; official Lit renderer interop is not part of current scope.
+4. Franky currently uses focused bespoke validation and tests; adopting official JSON-Schema validation is not necessary unless the separate interoperability phase is approved.
+5. True generative UI is implemented through the opt-in `a2ui_render` tool; standard-protocol conformance remains a separate, unapproved future phase. See the next-steps compatibility matrix.

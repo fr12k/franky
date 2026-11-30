@@ -6,11 +6,17 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
-        "lib",
         "src",
         "test",
     },
     .dependencies = .{
+        .a2ui = .{
+            // v0.1.1 — standalone A2UI catalog, validator, renderer, and tests.
+            // Adds assets.zig with @embedFile exports for renderer JS/CSS/presenter
+            // (files moved into src/renderer/ for path compatibility).
+            .url = "https://github.com/fr12k/franky-a2ui/archive/refs/tags/v0.1.1.tar.gz",
+            .hash = "a2ui-0.1.0-8YSbskYAAgB8aqCo4nioJqWM1jJxpp1mgJjXEHsQymt9",
+        },
         .zompress = .{
             .url = "https://github.com/fr12k/zompress/archive/refs/tags/v0.1.2.tar.gz",
             .hash = "zompress-0.0.1-hHj4JqyMAQBM_j4NZEiY3GdJ3ZLPYgYokIudfLOL0KLS",
