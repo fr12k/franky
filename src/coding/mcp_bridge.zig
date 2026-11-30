@@ -524,7 +524,8 @@ pub const McpBridge = struct {
         try frame.appendSlice(self.io_allocator, ",\"arguments\":");
         try frame.appendSlice(self.io_allocator, arguments_json);
         try frame.appendSlice(self.io_allocator, "}");
-        try self.writeJsonLine(io, &stream, frame.items);
+        var mut_stream = stream;
+        try self.writeJsonLine(io, &mut_stream, frame.items);
 
         // Block until the result arrives or timeout. Spin-wait with sleep
         // — the MVP has no condvar; the HTTP route's timeout is the
@@ -535,7 +536,9 @@ pub const McpBridge = struct {
             if (now - start > @as(i64, @intCast(timeout_ms))) {
                 return error.Timeout;
             }
-            std.Thread.sleep(5 * std.time.ns_per_ms);
+        // 5ms poll interval via libc nanosleep (no std.Thread.sleep in 0.17).
+            const ts = std.c.timespec{ .sec = 0, .nsec = 5 * 1000 * 1000 };
+            _ = std.c.nanosleep(&ts, null);
         }
         // `pc.result` is set by `deliverRpcResult` before `done` is set.
         const result = pc.result orelse return error.EmptyResult;

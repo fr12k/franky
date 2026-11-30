@@ -2217,6 +2217,15 @@ fn handleConnection(arg: ConnArg) void {
             respondA2uiAction(arg.session, &stream, arg.io, arg.allocator, req, carry);
             return;
         }
+        // v3.x -- LLM-free sandbox RPC: browser POSTs a sandbox handler
+        // call; franky bridges it over UDS to the sandboxed Python process
+        // and writes the result into the A2UI data model via SSE. No
+        // agent turn.
+        if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/a2ui/rpc")) {
+            const carry = hdr_buf[hdr_len.consumed..hdr_len.total];
+            respondA2uiRpc(arg.session, &stream, arg.io, arg.allocator, req, carry);
+            return;
+        }
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/a2ui.html")) {
             respondAsset(&stream, arg.io, web_a2ui_html, "text/html; charset=utf-8");
             return;
@@ -2665,6 +2674,211 @@ fn respondA2uiAction(
 
     sse_mod.respondJson(stream, io, 200, "{\"ok\":true}");
     runOneTurn(session, allocator, io, text);
+}
+
+/// v3.x -- `POST /a2ui/rpc` -- LLM-free sandbox RPC route. The browser
+/// POSTs `{service, handler, arguments, targetDataPath}`. Franky bridges
+/// the call over UDS to the sandboxed Python service, awaits the result,
+/// and writes it into the A2UI data model at `targetDataPath` via a
+/// broadcast `updateDataModel` envelope. No `run_mutex`, no agent turn.
+///
+/// On error/timeout: writes `{"error":"..."}` to `targetDataPath` so
+/// components bound via `@path` can branch on it. MVP: no latest-call-wins
+/// guard, 30s timeout.
+fn respondA2uiRpc(
+    session: *Session,
+    stream: *std.Io.net.Stream,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    req: sse_mod.Request,
+    carry: []const u8,
+) void {
+    const max_body: usize = 64 * 1024;
+    const want = if (req.content_length) |cl| @min(cl, max_body) else max_body;
+
+    var body_buf: std.ArrayList(u8) = .empty;
+    defer body_buf.deinit(allocator);
+    body_buf.appendSlice(allocator, carry[0..@min(carry.len, want)]) catch {
+        sse_mod.respondStatus(stream, io, 500, "Internal Server Error");
+        return;
+    };
+    if (body_buf.items.len < want) {
+        var r = stream.reader(io, &.{});
+        var chunk: [4096]u8 = undefined;
+        while (body_buf.items.len < want) {
+            const remaining = want - body_buf.items.len;
+            var vecs: [1][]u8 = .{chunk[0..@min(chunk.len, remaining)]};
+            const n = r.interface.readVec(&vecs) catch break;
+            if (n == 0) break;
+            body_buf.appendSlice(allocator, chunk[0..n]) catch {
+                sse_mod.respondStatus(stream, io, 500, "Internal Server Error");
+                return;
+            };
+        }
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = std.json.parseFromSlice(std.json.Value, a, body_buf.items, .{}) catch {
+        sse_mod.respondJson(stream, io, 400, "{\"ok\":false,\"error\":\"invalid JSON\"}");
+        return;
+    };
+    const root = parsed.value;
+    if (root != .object) {
+        sse_mod.respondJson(stream, io, 400, "{\"ok\":false,\"error\":\"body must be an object\"}");
+        return;
+    }
+    const obj = root.object;
+
+    const service_v = obj.get("service") orelse {
+        sse_mod.respondJson(stream, io, 400, "{\"ok\":false,\"error\":\"missing 'service'\"}");
+        return;
+    };
+    const handler_v = obj.get("handler") orelse {
+        sse_mod.respondJson(stream, io, 400, "{\"ok\":false,\"error\":\"missing 'handler'\"}");
+        return;
+    };
+    if (service_v != .string or service_v.string.len == 0) {
+        sse_mod.respondJson(stream, io, 400, "{\"ok\":false,\"error\":\"'service' must be a non-empty string\"}");
+        return;
+    }
+    if (handler_v != .string or handler_v.string.len == 0) {
+        sse_mod.respondJson(stream, io, 400, "{\"ok\":false,\"error\":\"'handler' must be a non-empty string\"}");
+        return;
+    }
+    const service = service_v.string;
+    const handler = handler_v.string;
+
+    // Arguments: serialize to JSON for the bridge frame. Default to {}.
+    var args_buf: std.Io.Writer.Allocating = .init(a);
+    if (obj.get("arguments")) |args| {
+        std.json.Stringify.value(args, .{}, &args_buf.writer) catch {
+            sse_mod.respondJson(stream, io, 400, "{\"ok\":false,\"error\":\"failed to serialize arguments\"}");
+            return;
+        };
+    } else {
+        args_buf.writer.writeAll("{}") catch {};
+    }
+    const args_json = args_buf.written();
+
+    // targetDataPath: optional JSON pointer where the result is written.
+    // Defaults to "/rpc/result".
+    const target_path: []const u8 = blk: {
+        if (obj.get("targetDataPath")) |tp| if (tp == .string and tp.string.len > 0) break :blk tp.string;
+        break :blk "/rpc/result";
+    };
+
+    // The bridge must be active.
+    const bridge = session.mcp_bridge orelse {
+        sse_mod.respondJson(stream, io, 503, "{\"ok\":false,\"error\":\"sandbox bridge not available (start with --mcp-code-mode)\"}");
+        return;
+    };
+
+    // Mint a call_id.
+    var rand: [8]u8 = undefined;
+    io.randomSecure(&rand) catch {
+        sse_mod.respondJson(stream, io, 500, "{\"ok\":false,\"error\":\"failed to generate call_id\"}");
+        return;
+    };
+    const call_id = std.fmt.allocPrint(a, "{x}", .{rand}) catch {
+        sse_mod.respondJson(stream, io, 500, "{\"ok\":false,\"error\":\"oom\"}");
+        return;
+    };
+
+    // Send the RPC call over the bridge. 30s timeout.
+    const rpc_result = bridge.rpcCall(io, service, handler, args_json, call_id, 30_000) catch |err| {
+        // Error: write {"error":"..."} to targetDataPath.
+        const err_msg = @errorName(err);
+        writeRpcResultToDataModel(session, allocator, target_path, null, err_msg);
+        sse_mod.respondJson(stream, io, 200, "{\"ok\":false,\"error\":\"rpc failed\"}");
+        return;
+    };
+    defer allocator.free(rpc_result);
+
+    // Success: write the result to targetDataPath.
+    // Check if the result is an error frame ({"error":"..."}).
+    const is_error = std.mem.startsWith(u8, rpc_result, "{\"error\"");
+    if (is_error) {
+        writeRpcResultToDataModel(session, allocator, target_path, null, rpc_result);
+    } else {
+        writeRpcResultToDataModel(session, allocator, target_path, rpc_result, null);
+    }
+
+    sse_mod.respondJson(stream, io, 200, "{\"ok\":true}");
+}
+
+/// Helper for respondA2uiRpc: write a result or error into the A2UI data
+/// model at `target_path` via a broadcast `updateDataModel` envelope.
+/// `result_json` is the success payload; `error_msg` is the error string.
+/// Exactly one must be non-null.
+fn writeRpcResultToDataModel(
+    session: *Session,
+    allocator: std.mem.Allocator,
+    target_path: []const u8,
+    result_json: ?[]const u8,
+    error_msg: ?[]const u8,
+) void {
+    // Build the data model patch: {<path>: <value>}
+    // The target_path is a JSON pointer like "/rpc/result".
+    // Convert it to a nested object path for updateDataModel.
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    const w = &buf.writer;
+    w.writeAll("{\"updateDataModel\":{\"surfaceId\":\"main\",\"data\":") catch return;
+
+    // Build the nested object from the JSON pointer path.
+    var path_iter = std.mem.splitScalar(u8, target_path, '/');
+    var depth: usize = 0;
+    var first_seg = true;
+    while (path_iter.next()) |seg| {
+        if (seg.len == 0) continue;
+        if (first_seg) {
+            w.writeAll("{") catch return;
+            first_seg = false;
+        } else {
+            w.writeAll(":{") catch return;
+        }
+        // JSON-encode the key.
+        a2ui_render_tool.jsonStringifyStr(w, seg) catch return;
+        w.writeAll(":") catch return;
+        depth += 1;
+    }
+    if (first_seg) {
+        w.writeAll("{") catch return;
+        first_seg = false;
+    }
+
+    // Write the value.
+    if (result_json) |r| {
+        w.writeAll(r) catch return;
+    } else if (error_msg) |e| {
+        // Error: write {"error":"..."} or the raw error frame.
+        if (std.mem.startsWith(u8, e, "{\"error\"")) {
+            w.writeAll(e) catch return;
+        } else {
+            w.writeAll("{\"error\":") catch return;
+            a2ui_render_tool.jsonStringifyStr(w, e) catch return;
+            w.writeAll("}") catch return;
+        }
+    } else {
+        w.writeAll("null") catch return;
+    }
+
+    // Close all nested objects.
+    var i: usize = 0;
+    while (i < depth) : (i += 1) w.writeAll("}") catch return;
+    // Close the data object.
+    w.writeAll("}") catch return;
+    // Close the updateDataModel envelope.
+    w.writeAll("}}") catch return;
+
+    // Apply the envelope to the A2UI session (validates + broadcasts).
+    var env_arena = std.heap.ArenaAllocator.init(allocator);
+    defer env_arena.deinit();
+    const ea = env_arena.allocator();
+    const env_parsed = std.json.parseFromSlice(std.json.Value, ea, buf.written(), .{}) catch return;
+    _ = session.a2ui_state.applyEnvelope(allocator, env_parsed.value) catch return;
 }
 
 /// §4.4 — render a `tool_permission_request` as an A2UI form. The
