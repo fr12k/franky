@@ -11,11 +11,13 @@
     },
     .dependencies = .{
         .a2ui = .{
-            // v0.1.1 — standalone A2UI catalog, validator, renderer, and tests.
-            // Adds assets.zig with @embedFile exports for renderer JS/CSS/presenter
-            // (files moved into src/renderer/ for path compatibility).
-            .url = "https://github.com/fr12k/franky-a2ui/archive/refs/tags/v0.1.1.tar.gz",
-            .hash = "a2ui-0.1.0-8YSbskYAAgB8aqCo4nioJqWM1jJxpp1mgJjXEHsQymt9",
+            // v0.2.1 — A2UI v1.0 catalog gap closure.
+            // 11 new components (Image, Icon, Video, AudioPlayer, List, Divider,
+            // Tabs, Modal, ChoicePicker, Slider, DateTimeInput), 7 updated
+            // components aligned with v1.0 spec, safeUrl security, ARIA.
+            // Backward compatible — renderer accepts old and new property names.
+            .url = "https://github.com/franky-agent/franky-a2ui/releases/download/v0.2.1/franky-a2ui-v0.2.1.tar.gz",
+            .hash = "a2ui-0.2.1-8YSbsikoAwCF36OyMNJd9nSu1xylx6dQWne53CG00wLj",
         },
         .zompress = .{
             .url = "https://github.com/fr12k/zompress/archive/refs/tags/v0.1.2.tar.gz",

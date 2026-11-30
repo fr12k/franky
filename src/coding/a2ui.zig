@@ -731,19 +731,43 @@ pub const system_prompt_block: []const u8 =
     \\- `deleteSurface` — `{"deleteSurface":{"surfaceId":"main"}}` clears the UI.
     \\
     \\Catalog (only these components exist):
-    \\- `Column` / `Row`: `{"id","component":"Column","children":["<id>",...]}`
-    \\- `Card`: `{"id","component":"Card","title":"...","subtitle":"...","children":[...]}`
-    \\  (title/subtitle optional; a titled container for grouping content)
-    \\- `Text`: `{"id","component":"Text","text":"..."}` — text is a string or an explicit `@path` / `@local` binding.
-    \\- `Button`: `{"id","component":"Button","label":"...","action":{"event":{"name":"<snake_case>","userMessage":"...","context":{"k":{"@path":"/..."}}}}}`
+    \\- `Column` / `Row`: `{"id","component":"Column","children":["<id>",...],"justify":"...","align":"...","weight":N}`
+    \\  Optional v1.0: `justify` (start|center|end|spaceBetween|spaceAround|spaceEvenly|stretch), `align` (start|center|end|stretch), `weight` (flex-grow number).
+    \\- `Card`: `{"id","component":"Card","child":"<id>"}` (v1.0: single child by ID).
+    \\  Legacy: `"title":"...","subtitle":"...","children":[...]` still accepted.
+    \\  Wrap multiple elements in a Column/Row and pass that container's ID as `child`.
+    \\- `Text`: `{"id","component":"Text","text":"...","variant":"body|caption"}`
+    \\  — text is a string or an explicit `@path` / `@local` binding. Optional `variant` (default "body").
+    \\- `Button`: `{"id","component":"Button","child":"<textId>","variant":"default|primary|borderless","action":{"event":{"name":"<snake_case>","userMessage":"...","context":{"k":{"@path":"/..."}}}}}`
+    \\  v1.0: `child` is an ID ref to a Text or Icon component. Legacy `label` (string) still accepted.
     \\  Only explicitly listed values are submitted. Direct `@path` context values resolve against server data at click time; `@local` is not resolved for agent submission.
     \\- Local-only buttons use `action.local`, distinct from `action.event`; local actions write only under `/local/`, run in the browser, and never send an agent turn. Operations are bounded `increment` and scalar `setPath`; do not combine `local` and `event`.
     \\- Dynamic Text and `visible` may bind explicitly to server state with `{"@path":"/server/value"}` or client-only state with `{"@local":"/local/value"}`. There is no implicit fallback. `visible` is true only when the resolved value is boolean true.
-    \\- `TextField`: `{"id","component":"TextField","label":"...","value":{"@path":"/form/field"}}`
-    \\  (edits update the local model; include the bound path in Button context to submit it.
-    \\  Local edits can be lost on a snapshot or overwritten by a server update.)
-    \\- `CheckBox`: `{"id","component":"CheckBox","label":"...","checked":{"@path":"/form/flag"}}`
-    \\  (two-way bound boolean; `checked` may also be a literal `true`/`false`)
+    \\- `TextField`: `{"id","component":"TextField","label":"...","value":{"@path":"/form/field"},"placeholder":"...","variant":"shortText|longText|number|obscured"}`
+    \\  Optional v1.0: `placeholder` (string or binding), `variant` (default "shortText"; longText renders a textarea, number a numeric input, obscured a password field).
+    \\  Edits update the local model; include the bound path in Button context to submit it.
+    \\  Local edits can be lost on a snapshot or overwritten by a server update.
+    \\- `CheckBox`: `{"id","component":"CheckBox","label":"...","value":{"@path":"/form/flag"}}`
+    \\  v1.0: uses `value` (DynamicBoolean). Legacy `checked` still accepted. Two-way bound boolean; may also be a literal `true`/`false`.
+    \\- `Image`: `{"id","component":"Image","url":"...","description":"...","fit":"contain|cover|fill|none|scaleDown","variant":"icon|avatar|smallFeature|mediumFeature|largeFeature|header"}`
+    \\  Required `url` (string or binding). Optional `description` (alt text), `fit` (default "fill"), `variant` (default "mediumFeature").
+    \\- `Icon`: `{"id","component":"Icon","name":"home"}` — inline icon from the built-in set.
+    \\  `name` is a string enum (e.g. home, check, warning, star, search, settings, edit, delete, download, upload, etc.) or `{"svgPath":"..."}`.
+    \\- `Video`: `{"id","component":"Video","url":"...","posterUrl":"..."}` — video player with controls. Required `url`, optional `posterUrl`.
+    \\- `AudioPlayer`: `{"id","component":"AudioPlayer","url":"...","description":"..."}` — audio player with controls. Required `url`, optional `description` (aria-label).
+    \\- `List`: `{"id","component":"List","children":[...],"direction":"vertical|horizontal","align":"start|center|end|stretch"}`
+    \\  Semantic list. Children are wrapped in `<li>` elements. Optional `direction` (default "vertical"), `align` (default "stretch").
+    \\- `Divider`: `{"id","component":"Divider","axis":"horizontal|vertical"}` — divider line. Optional `axis` (default "horizontal").
+    \\- `Tabs`: `{"id","component":"Tabs","tabs":[{"label":"A","child":"<id>"},{"label":"B","child":"<id>"}]}`
+    \\  Tabbed panel switcher. Each tab has a `label` and a `child` (component ID). First tab is active by default. ARIA tablist semantics.
+    \\- `Modal`: `{"id","component":"Modal","trigger":"<id>","content":"<id>"}`
+    \\  Dialog overlay. `trigger` is the component ID that opens the modal on click; `content` is the component ID rendered inside. Close button and click-outside to dismiss. ARIA dialog semantics.
+    \\- `ChoicePicker`: `{"id","component":"ChoicePicker","variant":"multipleSelection|mutuallyExclusive","options":[{"value":"a","label":"A"}],"value":["a"],"displayStyle":"checkbox|chips","filterable":true}`
+    \\  Multi-select or radio group. Required `variant`, `options` (array of {value,label}), `value` (array of strings or binding). Optional `displayStyle` (default "checkbox"), `filterable` (default false).
+    \\- `Slider`: `{"id","component":"Slider","label":"...","min":0,"max":100,"value":50,"steps":10}`
+    \\  Range slider. Required `max`, `value` (number or binding). Optional `label`, `min` (default 0), `steps` (integer for discrete divisions).
+    \\- `DateTimeInput`: `{"id","component":"DateTimeInput","value":{"@path":"/date"},"enableDate":true,"enableTime":false,"min":"...","max":"...","label":"..."}`
+    \\  Date and/or time picker. Required `value` (binding for two-way). Optional `enableDate` (default true), `enableTime` (default false), `min`/`max` (ISO 8601 strings), `label`.
     \\- `ToolCall`: `{"id","component":"ToolCall","name":"bash","args":"...","result":"...","status":"running|done|error"}`
     \\  (a tool-invocation card; only `name` is required)
     \\- `CodeBlock`: `{"id","component":"CodeBlock","code":"...","lang":"zig"}` (`lang` optional)
@@ -940,7 +964,7 @@ test "applyEnvelope: CheckBox and Card validate" {
     defer freeCopy(testing.allocator, bad);
     const err = (try session.applyEnvelope(testing.allocator, bad)).?;
     defer testing.allocator.free(err);
-    try testing.expect(std.mem.indexOf(u8, err, "CheckBox.checked") != null);
+    try testing.expect(std.mem.indexOf(u8, err, "CheckBox") != null);
 }
 
 test "applyEnvelope: dynamic props accept explicit server and local bindings only" {
@@ -1018,13 +1042,13 @@ test "applyEnvelope: TextField, CheckBox and button context reject malformed bin
         .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":{\"@path\":\"/safe/constructor/x\"}}", .expect = "TextField.value" },
         .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":{\"@path\":\"/a\",\"extra\":1}}", .expect = "TextField.value" },
         .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":\"x\"}", .expect = "TextField.value" },
-        .{ .body = "{\"id\":\"cb\",\"component\":\"CheckBox\",\"label\":\"L\",\"checked\":{\"@path\":\"\"}}", .expect = "CheckBox.checked" },
-        .{ .body = "{\"id\":\"cb\",\"component\":\"CheckBox\",\"label\":\"L\",\"checked\":{\"@call\":\"x\"}}", .expect = "CheckBox.checked" },
+        .{ .body = "{\"id\":\"cb\",\"component\":\"CheckBox\",\"label\":\"L\",\"checked\":{\"@path\":\"\"}}", .expect = "CheckBox" },
+        .{ .body = "{\"id\":\"cb\",\"component\":\"CheckBox\",\"label\":\"L\",\"checked\":{\"@call\":\"x\"}}", .expect = "CheckBox" },
         .{ .body = "{\"id\":\"b\",\"component\":\"Button\",\"label\":\"B\",\"action\":{\"event\":{\"name\":\"go\",\"userMessage\":5}}}", .expect = "userMessage" },
         .{ .body = "{\"id\":\"b\",\"component\":\"Button\",\"label\":\"B\",\"action\":{\"event\":{\"name\":\"go\",\"context\":[]}}}", .expect = "context" },
         .{ .body = "{\"id\":\"b\",\"component\":\"Button\",\"label\":\"B\",\"action\":{\"event\":{\"name\":\"go\",\"context\":{\"k\":{\"@path\":\"form/k\"}}}}}", .expect = "context binding" },
         .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":{\"@local\":\"/local/name\",\"@path\":\"/name\"}}", .expect = "TextField.value" },
-        .{ .body = "{\"id\":\"cb\",\"component\":\"CheckBox\",\"label\":\"L\",\"checked\":{\"@local\":\"/local/ok\",\"@path\":\"/ok\"}}", .expect = "CheckBox.checked" },
+        .{ .body = "{\"id\":\"cb\",\"component\":\"CheckBox\",\"label\":\"L\",\"checked\":{\"@local\":\"/local/ok\",\"@path\":\"/ok\"}}", .expect = "CheckBox" },
         .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":{\"@local\":\"/local/name\",\"@path\":\"/name\"}}", .expect = "TextField.value" },
     };
     for (cases, 0..) |case, case_index| {
