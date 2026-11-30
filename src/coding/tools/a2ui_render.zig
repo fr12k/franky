@@ -53,7 +53,9 @@ pub fn tool(session: *a2ui_mod.Session) at.AgentTool {
             "Tabs, Modal, ChoicePicker, Slider, DateTimeInput. " ++
             "Buttons support local setPath/increment actions under /local; " ++
             "dynamic props may bind with @path (server model) or @local (client-only model), including visible. " ++
-            "Local model values are never sent to the agent unless explicitly included in an event context.",
+            "Local model values are never sent to the agent unless explicitly included in an event context. " ++
+            "Phase 5: @call function bindings (14 Basic Catalog functions), @checks validation arrays on checkable components, " ++
+            "@accessibility ARIA attributes, @metadata extensions, @catalogId overrides, template ChildLists, action.functionCall.",
         .parameters_json = parameters_json,
         .execution_mode = .sequential,
         .ctx = @ptrCast(session),

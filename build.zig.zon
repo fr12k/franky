@@ -11,13 +11,15 @@
     },
     .dependencies = .{
         .a2ui = .{
-            // v0.2.1 — A2UI v1.0 catalog gap closure.
-            // 11 new components (Image, Icon, Video, AudioPlayer, List, Divider,
-            // Tabs, Modal, ChoicePicker, Slider, DateTimeInput), 7 updated
-            // components aligned with v1.0 spec, safeUrl security, ARIA.
+            // v0.3.2 — Phase 5: @checks, @call functions, @metadata, @accessibility,
+            // @catalogId, template ChildLists, action.functionCall.
+            // 14 Basic Catalog functions (required, regex, length, numeric, email,
+            // formatString/Number/Currency/Date, pluralize, openUrl, and/or/not, @index).
+            // Renderer fixes: @checks evaluation, @accessibility ARIA, openUrl,
+            // ChoicePicker filter, @path /local/ fallback, Button check error feedback.
             // Backward compatible — renderer accepts old and new property names.
-            .url = "https://github.com/franky-agent/franky-a2ui/releases/download/v0.2.1/franky-a2ui-v0.2.1.tar.gz",
-            .hash = "a2ui-0.2.1-8YSbsikoAwCF36OyMNJd9nSu1xylx6dQWne53CG00wLj",
+            .url = "https://github.com/fr12k/franky-a2ui/archive/refs/tags/v0.3.2.tar.gz",
+            .hash = "a2ui-0.3.0-8YSbspv0AwBc96NBQHalOCZLqRgYr1AYPL59C6iMtz44",
         },
         .zompress = .{
             .url = "https://github.com/fr12k/zompress/archive/refs/tags/v0.1.2.tar.gz",

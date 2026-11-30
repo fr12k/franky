@@ -15,8 +15,9 @@
 //!   - Host-side projection: `upsertComponents` / `removeComponents`
 //!     let the proxy inject UI (e.g. tool-permission forms per plan
 //!     §4.4) without going through the LLM tool path.
-//!   - Dynamic strings: plain string or `{ "@path": "/json/pointer" }`.
-//!     `@call` function bindings are NOT supported (rejected).
+//!   - Dynamic strings: plain string or `{ "@path": "/json/pointer" }`,
+//!     `{ "@local": "/local/..." }`, or `{ "@call": "fn", "args": {...} }`.
+//!     @call binds to Basic Catalog functions (Phase 5).
 //!   - Two-way binding is renderer-local per spec; state reaches the
 //!     agent only via `action` messages (`POST /a2ui/action`), which
 //!     are appended to the transcript as user messages and drive a
@@ -792,6 +793,13 @@ pub const system_prompt_block: []const u8 =
     \\- `Alert`: `{"id":"msg","component":"Alert","text":"Build failed","tone":"error"}`
     \\  Use for important messages to the user. Required `text` is a nonblank string (at most 512 UTF-8 bytes) or a single `@path` binding.
     \\  Optional literal `tone`: `info` (default), `success`, `warning`, or `error`. The text must convey the message; color alone must not carry it.
+    \\ Dynamic values (strings, `visible`, check conditions) may be a literal, an `@path` binding (server model), an `@local` binding (client-only model), or a `@call` function binding (Phase 5). `@call` invokes Basic Catalog functions: `required`, `regex`, `length`, `numeric`, `email`, `formatString`, `formatNumber`, `formatCurrency`, `formatDate`, `pluralize`, `openUrl`, `and`, `or`, `not`, `@index`.
+    \\ `@checks` (Phase 5): validation arrays on checkable components (`TextField`, `ChoicePicker`, `Slider`, `CheckBox`, `DateTimeInput`, `Button`). Each check is `{"@call":"required","args":{"value":{"@path":"/form/email"}},"message":"Email is required"}` or a `@path`/`@local` DataBinding condition. The renderer evaluates checks on input/click; failed checks block Button actions and show error messages.
+    \\ `@accessibility` (Phase 5): `{"label":"...","description":"...","live":"off|polite|assertive","hidden":bool}` sets ARIA attributes on the rendered element.
+    \\ `@metadata` (Phase 5): `{"extensions":{"key":"value"}}` for vendor metadata (invisible by design; keys must be UAX #31 identifiers).
+    \\ `@catalogId` (Phase 5): optional per-component string override for the catalog identifier.
+    \\ Template `ChildList`s (Phase 5): in `children` arrays, `{"componentId":"row","path":"/items/0"}` expands from the data model at render time.
+    \\ `action.functionCall` (Phase 5): Button actions may use `"functionCall":{"@call":"openUrl","args":{"url":"https://..."}}` as an alternative to `event` or `local` — runs a Basic Catalog function in the browser without an agent turn. An action must contain exactly one of `event`, `local`, or `functionCall`.
     \\`appendDataModel` (franky extension for streaming): 
     \\`{"appendDataModel":{"path":"/stream/msg","delta":"..."}}` appends `delta` to
     \\the string at `path` (created when missing). Prefer it over repeated
@@ -886,7 +894,7 @@ test "applyEnvelope: non-string child reference is rejected" {
     defer freeCopy(testing.allocator, t);
     const err = (try session.applyEnvelope(testing.allocator, t)).?;
     defer testing.allocator.free(err);
-    try testing.expect(std.mem.indexOf(u8, err, "child reference must be a component id string") != null);
+    try testing.expect(std.mem.indexOf(u8, err, "child must be a component id string") != null);
 }
 
 test "upsertComponents: injects, replaces, and removeComponents prunes" {
@@ -1019,7 +1027,7 @@ test "applyEnvelope: local button actions accept only bounded setPath and increm
     defer freeCopy(testing.allocator, mixed);
     const mixed_err = (try session.applyEnvelope(testing.allocator, mixed)).?;
     defer testing.allocator.free(mixed_err);
-    try testing.expect(std.mem.indexOf(u8, mixed_err, "exactly one of event or local") != null);
+    try testing.expect(std.mem.indexOf(u8, mixed_err, "exactly one of event, local, or functionCall") != null);
 }
 
 test "applyEnvelope: visible must be a boolean literal" {
@@ -1215,7 +1223,7 @@ test "pointerAppendString: RFC 6901 escapes" {
     try testing.expect(std.mem.indexOf(u8, snap, "\"a~b\":{\"c/d\":\"x\"}") != null);
 }
 
-test "applyEnvelope: @call binding is rejected" {
+test "applyEnvelope: @call binding with invalid args is rejected" {
     var session = Session.init(testing.allocator, undefined);
     defer session.deinit();
     const t = try parse(testing.allocator,
@@ -1224,7 +1232,23 @@ test "applyEnvelope: @call binding is rejected" {
     defer freeCopy(testing.allocator, t);
     const err = (try session.applyEnvelope(testing.allocator, t)).?;
     defer testing.allocator.free(err);
-    try testing.expect(std.mem.indexOf(u8, err, "EXPRESSION_ERROR") != null);
+    try testing.expect(std.mem.indexOf(u8, err, "VALIDATION_FAILED") != null);
+    try testing.expect(std.mem.indexOf(u8, err, "openUrl") != null);
+}
+
+test "applyEnvelope: @call binding with valid args is accepted" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+    const t = try parse(testing.allocator,
+        \\{"updateComponents":{"components":[{"id":"t","component":"Text","text":{"@call":"formatString","args":{"value":"hello"}}}]}}
+    );
+    defer freeCopy(testing.allocator, t);
+    const maybe_err = try session.applyEnvelope(testing.allocator, t);
+    if (maybe_err) |err| {
+        defer testing.allocator.free(err);
+        std.debug.print("unexpectedly rejected valid @call binding: {s}\\n", .{err});
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "applyEnvelope: updateDataModel deep-merges" {
