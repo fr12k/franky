@@ -362,13 +362,23 @@ pub const McpBridge = struct {
             for (handler_names.items) |h| self.io_allocator.free(h);
             handler_names.deinit(self.io_allocator);
         }
-        if (obj.get("handlers")) |h| if (h == .array) {
-            for (h.array.items) |item| {
-                if (item == .string) {
-                    try handler_names.append(self.io_allocator, try self.io_allocator.dupe(u8, item.string));
+        if (obj.get("handlers")) |h| {
+            log.log(.debug, "mcp-bridge", "service_ready", "handlers field type={s}", .{@tagName(h)});
+            if (h == .array) {
+                log.log(.debug, "mcp-bridge", "service_ready", "handlers array len={d}", .{h.array.items.len});
+                for (h.array.items) |item| {
+                    if (item == .string) {
+                        try handler_names.append(self.io_allocator, try self.io_allocator.dupe(u8, item.string));
+                    } else {
+                        log.log(.warn, "mcp-bridge", "service_ready", "handler item not string: type={s}", .{@tagName(item)});
+                    }
                 }
+            } else {
+                log.log(.warn, "mcp-bridge", "service_ready", "handlers field is not array: type={s}", .{@tagName(h)});
             }
-        };
+        } else {
+            log.log(.warn, "mcp-bridge", "service_ready", "no handlers field in service_ready frame", .{});
+        }
 
         // Register the service under the bridge mutex.
         const svc = try self.io_allocator.create(Service);
@@ -428,6 +438,7 @@ pub const McpBridge = struct {
             };
             if (n == 0) break;
             try buf.appendSlice(self.io_allocator, chunk[0..n]);
+            log.log(.debug, "mcp-bridge", "rpc_result", "serveServiceConnection: read {d} bytes, buf_len={d} has_newline={any}", .{ n, buf.items.len, std.mem.indexOfScalar(u8, buf.items, '\n') != null });
             // Process all complete lines in the buffer.
             while (std.mem.indexOfScalar(u8, buf.items, '\n')) |nl| {
                 const line = std.mem.trim(u8, buf.items[0..nl], " \t\r\n");
@@ -436,42 +447,62 @@ pub const McpBridge = struct {
                 std.mem.copyForwards(u8, buf.items[0..rest.len], rest);
                 buf.shrinkRetainingCapacity(rest.len);
                 if (line.len == 0) continue;
+                log.log(.debug, "mcp-bridge", "rpc_result", "calling deliverRpcResult: line_len={d}", .{line.len});
                 self.deliverRpcResult(io, line) catch {};
             }
             if (buf.items.len > 1 << 20) return error.Io;
         }
     }
 
+    /// Extract `call_id` from an `rpc_result` frame.
+    /// Frame format: `<call_id>\t<result_json>\n` (tab-separated).
+    /// The bridge splits on the first tab to get the call_id and the
+    /// raw result payload. No JSON parsing of the frame needed —
+    /// only the result payload should be valid JSON (and even that is
+    /// passed through as raw text to the proxy).
+    fn extractCallId(line: []const u8) ![]const u8 {
+        // Format: <call_id>\t<result>\n
+        // The call_id is everything before the first tab.
+        const tab_idx = std.mem.indexOfScalar(u8, line, '\t') orelse return error.NotFound;
+        return line[0..tab_idx];
+    }
+
+    /// Extract the result payload from an `rpc_result` frame.
+    /// Returns everything after the first tab (the raw result JSON).
+    fn extractResult(line: []const u8) []const u8 {
+        const tab_idx = std.mem.indexOfScalar(u8, line, '\t') orelse return line;
+        const after_tab = line[tab_idx + 1 ..];
+        // Truncate at newline if present.
+        const nl_idx = std.mem.indexOfScalar(u8, after_tab, '\n') orelse after_tab.len;
+        return after_tab[0..nl_idx];
+    }
+
     /// Correlate one `rpc_result` frame to a pending call and wake the waiter.
+    /// Frame format: `<call_id>\t<result_json>\n` (tab-separated, no JSON parse).
     fn deliverRpcResult(self: *McpBridge, io: std.Io, line: []const u8) !void {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.io_allocator, line, .{}) catch return;
-        defer parsed.deinit();
-        if (parsed.value != .object) return;
-        const obj = parsed.value.object;
-        const call_id = if (obj.get("call_id")) |c| (if (c == .string) c.string else "") else "";
-        if (call_id.len == 0) return;
+        const call_id = extractCallId(line) catch |err| {
+            log.log(.warn, "mcp-bridge", "rpc_result", "deliverRpcResult: extractCallId failed: err={s} line_len={d}", .{ @errorName(err), line.len });
+            return;
+        };
+        log.log(.debug, "mcp-bridge", "rpc_result", "deliverRpcResult: call_id={s} pending={any}", .{ call_id, self.pending_calls.contains(call_id) });
+        if (call_id.len == 0) {
+            log.log(.warn, "mcp-bridge", "rpc_result", "no call_id in frame", .{});
+            return;
+        }
 
         self.mutex.lockUncancelable(io);
         const pc = self.pending_calls.get(call_id) orelse {
             self.mutex.unlock(io);
+            log.log(.warn, "mcp-bridge", "rpc_result", "no pending call for call_id={s}", .{call_id});
             return;
         };
         self.mutex.unlock(io);
 
-        // Serialize the result payload (the `result` field, or the whole
-        // frame if the service sent an `error`).
-        var payload: std.ArrayList(u8) = .empty;
-        defer payload.deinit(self.io_allocator);
-        if (obj.get("error")) |e| {
-            try payload.appendSlice(self.io_allocator, "{\"error\":");
-            try jh.renderJson(&payload, self.io_allocator, e);
-            try payload.appendSlice(self.io_allocator, "}");
-        } else if (obj.get("result")) |res| {
-            try jh.renderJson(&payload, self.io_allocator, res);
-        } else {
-            try payload.appendSlice(self.io_allocator, "null");
-        }
-        pc.result = try self.io_allocator.dupe(u8, payload.items);
+
+        // Pass the raw result payload as-is (no JSON parse).
+        const result = extractResult(line);
+        pc.result = try self.io_allocator.dupe(u8, result);
+        log.log(.debug, "mcp-bridge", "rpc_result", "delivered: call_id={s} result_len={d}", .{ call_id, result.len });
         pc.done.store(true, .release);
     }
 
@@ -499,7 +530,6 @@ pub const McpBridge = struct {
 
         // Register a pending call so `deliverRpcResult` can find it.
         const pc = try self.io_allocator.create(PendingCall);
-        errdefer self.io_allocator.destroy(pc);
         pc.* = .{ .call_id = try self.io_allocator.dupe(u8, call_id) };
         self.mutex.lockUncancelable(io);
         try self.pending_calls.put(pc.call_id, pc);
@@ -516,8 +546,13 @@ pub const McpBridge = struct {
         }
 
         // Build + send the rpc_call frame.
+        // Format: <call_id>\t<rpc_call_json>\n (tab-separated).
+        // The Python runtime splits on the first tab to get call_id
+        // and the JSON body (service, handler, arguments).
         var frame: std.ArrayList(u8) = .empty;
         defer frame.deinit(self.io_allocator);
+        try frame.appendSlice(self.io_allocator, call_id);
+        try frame.append(self.io_allocator, '\t');
         try frame.appendSlice(self.io_allocator, "{\"op\":\"rpc_call\",\"service\":");
         try jh.appendJsonStr(&frame, self.io_allocator, service_id);
         try frame.appendSlice(self.io_allocator, ",\"handler\":");
@@ -528,7 +563,14 @@ pub const McpBridge = struct {
         try frame.appendSlice(self.io_allocator, arguments_json);
         try frame.appendSlice(self.io_allocator, "}");
         var mut_stream = stream;
-        try self.writeJsonLine(io, &mut_stream, frame.items);
+        // Write the rpc_call frame. If the write fails (EBADF etc),
+        // the service has crashed/disconnected — return an error
+        // instead of panicking.
+        self.writeJsonLine(io, &mut_stream, frame.items) catch |err| {
+            log.log(.warn, "mcp-bridge", "rpc_call", "write failed: service={s} call_id={s} err={s} (service crashed?)", .{ service_id, call_id, @errorName(err) });
+            return error.ServiceDisconnected;
+        };
+        log.log(.debug, "mcp-bridge", "rpc_call", "sent: service={s} handler={s} call_id={s}", .{ service_id, handler, call_id });
 
         // Block until the result arrives or timeout. Spin-wait with sleep
         // — the MVP has no condvar; the HTTP route's timeout is the
@@ -537,6 +579,7 @@ pub const McpBridge = struct {
         while (!pc.done.load(.acquire)) {
             const now = ai.stream.nowMillis();
             if (now - start > @as(i64, @intCast(timeout_ms))) {
+                log.log(.warn, "mcp-bridge", "rpc_call", "timeout: service={s} handler={s} call_id={s} timeout_ms={d}", .{ service_id, handler, call_id, timeout_ms });
                 return error.Timeout;
             }
         // 5ms poll interval via libc nanosleep (no std.Thread.sleep in 0.17).
@@ -569,6 +612,8 @@ pub const McpBridge = struct {
                 const os_tag = @import("builtin").os.tag;
                 if (os_tag == .linux or os_tag == .macos or os_tag == .freebsd) {
                     _ = std.c.kill(-svc.pid, .KILL);
+                    // Reap the zombie so it doesn't linger as <defunct>.
+                    _ = std.c.waitpid(svc.pid, null, 0);
                 }
             }
         }

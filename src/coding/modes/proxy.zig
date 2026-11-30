@@ -2788,11 +2788,15 @@ fn respondA2uiRpc(
     };
 
     // Send the RPC call over the bridge. 30s timeout.
+    ai.log.log(.info, "proxy", "a2ui.rpc", "service={s} handler={s} call_id={s} args={s}", .{ service, handler, call_id, args_json });
     const rpc_result = bridge.rpcCall(io, service, handler, args_json, call_id, 30_000) catch |err| {
         // Error: write {"error":"..."} to targetDataPath.
         const err_msg = @errorName(err);
+        ai.log.log(.warn, "proxy", "a2ui.rpc", "rpcCall failed: service={s} handler={s} call_id={s} err={s}", .{ service, handler, call_id, err_msg });
         writeRpcResultToDataModel(session, allocator, target_path, null, err_msg);
-        sse_mod.respondJson(stream, io, 200, "{\"ok\":false,\"error\":\"rpc failed\"}");
+        const err_resp = std.fmt.allocPrint(allocator, "{{\"ok\":false,\"error\":\"rpc failed: {s}\"}}", .{err_msg}) catch "{{\"ok\":false,\"error\":\"rpc failed\"}}";
+        defer allocator.free(err_resp);
+        sse_mod.respondJson(stream, io, 200, err_resp);
         return;
     };
     defer allocator.free(rpc_result);
@@ -2800,12 +2804,14 @@ fn respondA2uiRpc(
     // Success: write the result to targetDataPath.
     // Check if the result is an error frame ({"error":"..."}).
     const is_error = std.mem.startsWith(u8, rpc_result, "{\"error\"");
+    ai.log.log(.info, "proxy", "a2ui.rpc", "rpcCall result: call_id={s} is_error={any} len={d}", .{ call_id, is_error, rpc_result.len });
     if (is_error) {
         writeRpcResultToDataModel(session, allocator, target_path, null, rpc_result);
     } else {
         writeRpcResultToDataModel(session, allocator, target_path, rpc_result, null);
     }
 
+    ai.log.log(.info, "proxy", "a2ui.rpc", "rpcCall ok: service={s} handler={s} call_id={s}", .{ service, handler, call_id });
     sse_mod.respondJson(stream, io, 200, "{\"ok\":true}");
 }
 

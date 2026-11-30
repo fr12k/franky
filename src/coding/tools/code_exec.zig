@@ -28,6 +28,7 @@ const ai = @import("../types.zig").ai;
 const common = @import("common.zig");
 const truncate_mod = @import("truncate.zig");
 const bridge_mod = @import("../mcp_bridge.zig");
+const mcp_sdk_mod = @import("../mcp_sdk.zig");
 
 const log = ai.log;
 
@@ -38,7 +39,7 @@ const parameters_json =
     \\{"type":"object","required":["code"],"properties":{
     \\  "code":{"type":"string","description":"Python 3 source to execute. MCP tools are importable from .franky/mcp_sdk/<server>.py; call them and print a compact summary. Direct network access is disabled."},
     \\  "timeoutMs":{"type":"integer","description":"Max wall-clock runtime in milliseconds (default 30000)."},
-    \\  "serve":{"type":"boolean","description":"If true, spawn the script as a long-lived sandbox RPC service instead of a one-shot execution. The script must import franky_ui_rpc, register handlers, and call runtime.serve(). Returns {service_id, handlers} instead of stdout."},
+    \\  "serve":{"type":"boolean","description":"If true, spawn the script as a long-lived sandbox RPC service instead of a one-shot execution. The script must import franky_ui_rpc, register @rpc.handler functions, and call rpc.serve(). Returns {service_id, handlers} instead of stdout. RPC frame format (tab-separated): rpc_call = <call_id>\t<json_body>\n where json_body has {service,handler,arguments}. rpc_result = <call_id>\t<result_json>\n. The call_id is metadata (before the tab), not parsed from the JSON body."},
     \\  "serviceId":{"type":"string","description":"Optional name for the service (default: auto-generated). Used as the service_id in sandboxRpc calls."}}}
 ;
 
@@ -59,7 +60,7 @@ pub fn toolWithCtx(ctx: *CodeExecCtx) at.AgentTool {
     return .{
         .name = "code_exec",
         .description = "Run a Python 3 script in a network-isolated sandbox. MCP tools are available as Python modules under .franky/mcp_sdk/ (import via the modules listed in .franky/mcp_sdk/__init__.py); inspect them with read/grep first. Aggregate results in Python and print a compact summary — only stdout returns to you. Direct network access is blocked; MCP access goes through the local bridge. " ++
-            "With serve:true, the script becomes a long-lived RPC service: import franky_ui_rpc, register @handler functions, and call runtime.serve(). The tool returns {service_id, handlers} so you can render A2UI buttons that call those handlers via action.functionCall with @call sandboxRpc.",
+            "With serve:true, the script becomes a long-lived RPC service. Use `import franky_ui_rpc as rpc` to import the runtime, then register handlers with `@rpc.handler` and call `rpc.serve()`. The tool returns {service_id, handlers} so you can render A2UI buttons that call those handlers via action.functionCall with @call sandboxRpc. RPC frame format (tab-separated): rpc_call = <call_id>\t<json_body>\n where json_body has {service,handler,arguments}. rpc_result = <call_id>\t<result_json>\n. The call_id is metadata (before the tab), not parsed from the JSON body.",
         .parameters_json = parameters_json,
         .execution_mode = .sequential,
         .ctx = @ptrCast(ctx),
@@ -136,6 +137,14 @@ fn execute(
     // workspace bind-mount covers it). Atomic via temp+rename.
     const script_path = try writeScript(allocator, io, ctx.sdk_dir, code);
     defer allocator.free(script_path);
+
+    // v3.x -- ensure the UI RPC runtime exists in the SDK dir when serve:true.
+    // The SDK is generated at session startup, but if the session started
+    // before the _ui_runtime.py fix (or has no MCP tools), the files may
+    // be missing. Write them on-demand so serve:true is self-sufficient.
+    if (serve) {
+        try ensureUiRuntime(allocator, io, ctx.sdk_dir);
+    }
 
     // Keep MCP bridge credentials scoped to the child environment; do not
     // inherit the franky process's ambient environment.
@@ -240,6 +249,7 @@ fn serveMode(
 
     // Health-check: read one line from stdout with a timeout.
     // The Python runtime prints `READY <service_id> <handlers>\n`.
+    // Use MultiReader with Buffer(1) (stdout only) + fill timeout.
     var mr_buf: std.Io.File.MultiReader.Buffer(1) = undefined;
     var mr: std.Io.File.MultiReader = undefined;
     mr.init(allocator, io, mr_buf.toStreams(), &.{child.stdout.?});
@@ -270,14 +280,35 @@ fn serveMode(
     const nl_idx = std.mem.indexOfScalar(u8, stdout_bytes, '\n') orelse stdout_bytes.len;
     const ready_line = std.mem.trim(u8, stdout_bytes[0..nl_idx], " \t\r\n");
 
-    // Also capture any stderr for diagnostics.
-    _ = mr.fill(64, .none) catch {};
-    try mr.checkAnyError();
-    const stderr_slice = mr.toOwnedSlice(1) catch "";
-    defer if (stderr_slice.len > 0) allocator.free(stderr_slice);
+    // Capture any stderr for diagnostics (non-blocking drain).
+    var stderr_slice: []const u8 = "";
+    if (child.stderr) |*s| {
+        var stderr_chunk: [4096]u8 = undefined;
+        var stderr_r = s.reader(io, &.{});
+        while (true) {
+            var svecs: [1][]u8 = .{stderr_chunk[0..]};
+            const sn = stderr_r.interface.readVec(&svecs) catch break;
+            if (sn == 0) break;
+            // best-effort: just keep what we can, discard on cap
+            if (sn > 0) stderr_slice = stderr_chunk[0..sn];
+            break; // one read is enough for diagnostics
+        }
+    }
 
-    // If no READY line was received, the script failed before serving.
+    var handlers: std.ArrayList(u8) = .empty;
+    defer handlers.deinit(allocator);
+    // If no READY line was received, check the bridge registry as a fallback.
+    // The service may have registered via UDS (service_ready frame) but its
+    // buffered stdout READY line wasn't captured by the health check.
     if (!std.mem.startsWith(u8, ready_line, "READY")) {
+        // Check if the bridge has the service registered.
+        if (ctx.bridge.serviceHandlers(io, sid)) |bridge_handlers| {
+            // Service IS registered — use the bridge's handler list.
+            log.log(.info, "code_exec", "serve_ready", "service={s} registered via bridge (stdout READY not captured), handlers={d}", .{ sid, bridge_handlers.len });
+            for (bridge_handlers) |h| try handlers.appendSlice(allocator, h);
+            // Skip the READY-line parsing below — go straight to returning the result.
+            return serveResult(allocator, sid, handlers, child, io, ctx.sdk_dir);
+        }
         const msg = try std.fmt.allocPrint(allocator, "service did not print a READY line; got: {s}\n{s}", .{ ready_line, stderr_slice });
         defer allocator.free(msg);
         terminateProcessGroup(child, child_pid, io);
@@ -285,8 +316,6 @@ fn serveMode(
     }
 
     // Parse the READY line: `READY <service_id> <handler1>,<handler2>`.
-    var handlers: std.ArrayList(u8) = .empty;
-    defer handlers.deinit(allocator);
     if (std.mem.startsWith(u8, ready_line, "READY ")) {
         const rest = ready_line["READY ".len..];
         // <service_id> <handlers>
@@ -295,7 +324,39 @@ fn serveMode(
             try handlers.appendSlice(allocator, parsed_handlers);
         }
     }
+    return try serveResult(allocator, sid, handlers, child, io, ctx.sdk_dir);
+}
 
+/// Background thread that drains the service's stderr to a log file.
+/// Captures crash tracebacks after the health check.
+const StderrDrainArgs = struct {
+    fd: std.Io.File,
+    log_path: []const u8,
+    io: std.Io,
+};
+
+fn stderrDrainThread(args: StderrDrainArgs) void {
+    var chunk: [4096]u8 = undefined;
+    var r = args.fd.reader(args.io, &.{});
+    while (true) {
+        var vecs: [1][]u8 = .{chunk[0..]};
+        const n = r.interface.readVec(&vecs) catch break;
+        if (n == 0) break;
+        const f = std.Io.Dir.cwd().createFile(args.io, args.log_path, .{ .truncate = false }) catch break;
+        defer f.close(args.io);
+        f.writeStreamingAll(args.io, chunk[0..n]) catch {};
+    }
+}
+
+/// Extracted: build handlers JSON, close pipes, return tool result.
+fn serveResult(
+    allocator: std.mem.Allocator,
+    sid: []const u8,
+    handlers: std.ArrayList(u8),
+    child: *std.process.Child,
+    io: std.Io,
+    sdk_dir: []const u8,
+) !at.ToolResult {
     // Build the handlers JSON array from the comma-separated list.
     var handlers_json: std.ArrayList(u8) = .empty;
     defer handlers_json.deinit(allocator);
@@ -315,13 +376,23 @@ fn serveMode(
     }
     try handlers_json.append(allocator, ']');
 
-    // Close the child's stdout/stderr pipes — the service communicates
-    // solely over UDS from now on. We do NOT call child.wait or kill;
-    // the process stays alive for the session.
+    // Redirect the child's stderr to a log file so we can diagnose
+    // crashes after the health check. Keep stdout closed (the service
+    // communicates solely over UDS from now on).
     if (child.stdout) |*s| s.close(io);
-    if (child.stderr) |*s| s.close(io);
     child.stdout = null;
-    child.stderr = null;
+    // Redirect stderr to <sdk_dir>/<service_id>.stderr.log
+    const stderr_log_path = try std.fmt.allocPrint(allocator, "{s}/{s}.stderr.log", .{ sdk_dir, sid });
+    // Spawn a background thread to drain ALL stderr (initial + future crash
+    // tracebacks) to the log file. The thread exits when the pipe
+    // closes (child process exits).
+    if (child.stderr) |*s| {
+        const stderr_fd = s.*;
+        child.stderr = null; // detach so child deinit doesn't close it
+        const drain_args = StderrDrainArgs{ .fd = stderr_fd, .log_path = stderr_log_path, .io = io };
+        _ = try std.Thread.spawn(.{}, stderrDrainThread, .{drain_args});
+        log.log(.info, "code_exec", "serve_stderr_log", "stderr log at {s} (background drain active)", .{stderr_log_path});
+    }
 
     // Return {service_id, handlers} as the tool result.
     const text = try std.fmt.allocPrint(allocator, "{{\"service_id\":\"{s}\",\"handlers\":{s}}}", .{ sid, handlers_json.items });
@@ -390,6 +461,32 @@ fn writeScript(allocator: std.mem.Allocator, io: std.Io, sdk_dir: []const u8, co
     defer f.close(io);
     try f.writeStreamingAll(io, code);
     return path;
+}
+
+/// v3.x -- Ensure _ui_runtime.py + franky_ui_rpc.py exist in the SDK dir.
+/// If missing (stale SDK or session started before the fix), write them
+/// on-demand so code_exec serve:true is self-sufficient.
+fn ensureUiRuntime(allocator: std.mem.Allocator, io: std.Io, sdk_dir: []const u8) !void {
+    // Verify the SDK directory exists.
+    if (!socketExists(io, sdk_dir)) {
+        log.log(.warn, "code_exec", "ensure_ui_runtime", "SDK dir does not exist: {s} — creating it", .{sdk_dir});
+        std.Io.Dir.cwd().createDirPath(io, sdk_dir) catch |err| {
+            log.log(.err, "code_exec", "ensure_ui_runtime", "failed to create SDK dir {s}: {s}", .{ sdk_dir, @errorName(err) });
+            return err;
+        };
+    }
+    // Always write _ui_runtime.py + franky_ui_rpc.py — the on-disk
+    // copy may be stale (e.g. from before the newline escaping fix).
+    try mcp_sdk_mod.writeAtomic(allocator, io, sdk_dir, "_ui_runtime.py", mcp_sdk_mod.ui_runtime_py);
+    try mcp_sdk_mod.writeAtomic(allocator, io, sdk_dir, "franky_ui_rpc.py", "import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _ui_runtime import handler, serve, _handlers, _sock\n");
+    // Verify the written file contains the tab-separated format
+    // (the Python code uses "\t" which in the Zig source is literal backslash-t,
+    // but in the generated Python file Python interprets \t as a tab).
+    if (std.mem.indexOf(u8, mcp_sdk_mod.ui_runtime_py, "\\t") == null) {
+        log.log(.warn, "code_exec", "ensure_ui_runtime", "WARNING: _ui_runtime.py does NOT contain tab separator — stale source!", .{});
+    } else {
+        log.log(.info, "code_exec", "ensure_ui_runtime", "wrote _ui_runtime.py + franky_ui_rpc.py to {s} (tab-separated format verified)", .{sdk_dir});
+    }
 }
 
 /// Probe which sandbox primitive is usable on this host, in preference

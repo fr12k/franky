@@ -24,43 +24,9 @@ window.A2UI = (function () {
         },
     });
 
-    // v3.x -- sandboxRpc interceptor. The vendored renderer's
-    // evaluateFunctionCall only knows Basic Catalog functions; sandboxRpc
-    // is a franky extension that POSTs to /a2ui/rpc (LLM-free backend
-    // call). We intercept button clicks in the capture phase so the
-    // renderer's own handler never sees sandboxRpc (it would no-op).
-    function findComponentById(id) {
-        for (const c of state.components) if (c.id === id) return c;
-        return null;
-    }
-
-    function handleSandboxRpc(def) {
-        const fc = def.action && def.action.functionCall;
-        if (!fc || fc["@call"] !== "sandboxRpc") return false;
-        const args = fc.args || {};
-        // Resolve @path/@local refs in arguments before POSTing.
-        const resolved = {};
-        for (const [k, v] of Object.entries(args)) {
-            resolved[k] = resolveDynamic(v);
-        }
-        fetch("/a2ui/rpc", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(resolved),
-        }).catch((e) => console.error("sandboxRpc POST failed", e));
-        return true;
-    }
-
-    function onSurfaceClick(e) {
-        const btn = e.target.closest("button");
-        if (!btn || !btn.dataset.componentId) return;
-        const def = findComponentById(btn.dataset.componentId);
-        if (!def) return;
-        if (handleSandboxRpc(def)) {
-            e.preventDefault();
-            e.stopPropagation();
-        }
-    }
+    // v3.x -- sandboxRpc is now handled natively by the franky-a2ui
+    // renderer (evaluateFunctionCall recognizes @call sandboxRpc
+    // and POSTs to /a2ui/rpc). No monkey-patch needed here.
 
     function render() {
         if (!surfaceEl) return;
@@ -158,8 +124,6 @@ window.A2UI = (function () {
     function init(opts) {
         surfaceEl = document.getElementById("a2ui-surface");
         onUpdate = (opts && opts.onSurfaceUpdate) || null;
-        // v3.x -- capture-phase click interceptor for sandboxRpc buttons.
-        surfaceEl.addEventListener("click", onSurfaceClick, true);
         render();
         connect();
     }

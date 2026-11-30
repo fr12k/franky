@@ -83,7 +83,28 @@ pub fn generate(
         });
     }
 
-    if (servers.items.len == 0) return 0;
+    if (servers.items.len == 0) {
+        // v3.x -- Even with no MCP servers, generate the SDK dir + _runtime.py +
+        // _ui_runtime.py so code_exec serve:true works (the UI RPC runtime
+        // does not depend on MCP tools). Also create franky_ui_rpc.py as
+        // an importable alias for _ui_runtime.
+        const sdk_dir = try std.fs.path.join(allocator, &.{ workspace_root, sdk_rel_dir });
+        defer allocator.free(sdk_dir);
+        try std.Io.Dir.cwd().createDirPath(io, sdk_dir);
+        try writeAtomic(allocator, io, sdk_dir, "_runtime.py", runtime_py);
+        try writeAtomic(allocator, io, sdk_dir, "_ui_runtime.py", ui_runtime_py);
+        // franky_ui_rpc.py -- importable alias so model-authored scripts can
+        // `import franky_ui_rpc as rpc` without knowing the internal filename.
+        try writeAtomic(allocator, io, sdk_dir, "franky_ui_rpc.py", "import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _ui_runtime import handler, serve, _handlers, _sock\n");
+        // Minimal __init__.py so the package is importable.
+        try writeAtomic(allocator, io, sdk_dir, "__init__.py", "\n");
+        // Auto-git-ignore the generated SDK dir.
+        appendGitExclude(allocator, io, workspace_root) catch |err| {
+            log.log(.warn, "mcp-sdk", "generate", "git exclude update failed: {s}", .{@errorName(err)});
+        };
+        log.log(.info, "mcp-sdk", "generate", "wrote UI runtime SDK to {s} (no MCP servers)", .{sdk_dir});
+        return 0;
+    }
 
     const sdk_dir = try std.fs.path.join(allocator, &.{ workspace_root, sdk_rel_dir });
     defer allocator.free(sdk_dir);
@@ -95,6 +116,10 @@ pub fn generate(
     // v3.x — _ui_runtime.py: the sandbox RPC runtime for serve:true mode.
     // Imported by model-authored app.py scripts that register UI handlers.
     try writeAtomic(allocator, io, sdk_dir, "_ui_runtime.py", ui_runtime_py);
+
+    // v3.x — franky_ui_rpc.py: importable alias so model-authored scripts can
+    // `import franky_ui_rpc as rpc` without knowing the internal filename.
+    try writeAtomic(allocator, io, sdk_dir, "franky_ui_rpc.py", "import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _ui_runtime import handler, serve, _handlers, _sock\n");
 
     // __init__.py — re-export the available server module names.
     const init_src = try renderInitPy(allocator, servers.items);
@@ -193,6 +218,10 @@ pub const ui_runtime_py: []const u8 =
     \\        return {"message": args.get("text", "")}
     \\
     \\    rpc.serve()  # blocks: connect UDS, register, loop on rpc_call
+    \\
+    \\RPC frame format (tab-separated):
+    \\    rpc_call:  <call_id>\t<json_body>\n  (json_body has service,handler,arguments)
+    \\    rpc_result: <call_id>\t<result_json>\n  (call_id is metadata, before the tab)
     \\"""
     \\import json
     \\import os
@@ -214,7 +243,7 @@ pub const ui_runtime_py: []const u8 =
     \\def _read_line(sock):
     \\    """Read one newline-terminated line from sock."""
     \\    buf = b""
-    \\    while not buf.endswith(b"\\n"):
+    \\    while not buf.endswith(b"\n"):
     \\        chunk = sock.recv(65536)
     \\        if not chunk:
     \\            return None
@@ -224,7 +253,7 @@ pub const ui_runtime_py: []const u8 =
     \\
     \\def _write_line(sock, text):
     \\    """Write one line (text + newline) to sock."""
-    \\    sock.sendall((text + "\\n").encode("utf-8"))
+    \\    sock.sendall((text + "\n").encode("utf-8"))
     \\
     \\
     \\def serve():
@@ -260,44 +289,60 @@ pub const ui_runtime_py: []const u8 =
     \\        raise RuntimeError("bridge rejected registration: %s" % ack)
     \\
     \\    # Health-check line for code_exec serve:true.
-    \\    sys.stdout.write("READY %s %s\\n" % (service_id, ",".join(handler_names)))
-    \\    sys.stdout.flush()
+    \\    # The harness may have already captured a READY line from the user's
+    \\    # script and closed stdout. Catch BrokenPipeError so this
+    \\    # doesn't crash if stdout is closed.
+    \\    try:
+    \\        sys.stdout.write("READY %s %s\n" % (service_id, ",".join(handler_names)))
+    \\        sys.stdout.flush()
+    \\    except (BrokenPipeError, OSError):
+    \\        pass  # stdout closed by harness — that's OK
+    \\    _log("printed READY line (or stdout was already closed), entering main loop")
     \\
     \\    # Main loop: read rpc_call, dispatch, write rpc_result.
+    \\    # Frame format: <call_id>\t<json_body>\n (tab-separated).
+    \\    # The call_id is metadata (before the tab); the JSON body
+    \\    # contains service, handler, arguments.
     \\    while True:
     \\        line = _read_line(sock)
     \\        if line is None:
     \\            break
     \\        if not line:
     \\            continue
+    \\        # Split on the first tab to get call_id and JSON body.
+    \\        tab_idx = line.find("\t")
+    \\        if tab_idx < 0:
+    \\            continue
+    \\        call_id = line[:tab_idx]
+    \\        body = line[tab_idx + 1:]
     \\        try:
-    \\            req = json.loads(line)
+    \\            req = json.loads(body)
     \\        except json.JSONDecodeError:
     \\            continue
-    \\        call_id = req.get("call_id", "")
     \\        handler_name = req.get("handler", "")
     \\        arguments = req.get("arguments", {})
+    \\        # Ensure arguments is a dict (the browser may send a string
+    \\        # like '[object Object]' if @path bindings weren't resolved).
+    \\        if not isinstance(arguments, dict):
+    \\            _log("WARNING: arguments is not a dict (type=%s), wrapping" % type(arguments).__name__)
+    \\            arguments = {"raw": arguments}
+    \\        _log("rpc_call: call_id=%s handler=%s args=%s" % (call_id, handler_name, arguments))
     \\        if handler_name not in _handlers:
-    \\            _write_line(sock, json.dumps({
-    \\                "call_id": call_id,
+    \\            # Send rpc_result: <call_id>\t<error_json>\n
+    \\            _write_line(sock, call_id + "\t" + json.dumps({
     \\                "error": "unknown handler: %s" % handler_name,
     \\            }))
     \\            continue
     \\        try:
     \\            result = _handlers[handler_name](arguments)
-    \\            _write_line(sock, json.dumps({
-    \\                "call_id": call_id,
+    \\            _write_line(sock, call_id + "\t" + json.dumps({
     \\                "result": result,
     \\            }))
     \\        except Exception as exc:
-    \\            _write_line(sock, json.dumps({
-    \\                "call_id": call_id,
+    \\            _write_line(sock, call_id + "\t" + json.dumps({
     \\                "error": str(exc),
     \\                "traceback": traceback.format_exc(),
     \\            }))
-    \\
-    \\    sock.close()
-    \\    _sock = None
     \\
 ;
 
@@ -572,7 +617,7 @@ fn contains(items: []const []const u8, needle: []const u8) bool {
 // ─── atomic file writing ───────────────────────────────────────────
 
 /// Write `content` to `<dir>/<name>` atomically via temp file + rename.
-fn writeAtomic(
+pub fn writeAtomic(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: []const u8,
