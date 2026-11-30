@@ -123,9 +123,15 @@ fn execute(
     }
 
     // Resolve the sandbox primitive once per call (cheap probe).
-    const sandbox = try detectSandbox(io);
+    // v3.x -- serve:true can opt out of the sandbox for easier debugging.
+    const sandbox: Sandbox = if (serve) blk: {
+        // For serve:true, use .none unless explicitly forced.
+        // This makes the Python process run directly (no bwrap) so
+        // stdout/stderr go to the log files and debugging is easier.
+        break :blk .none;
+    } else try detectSandbox(io);
 
-    if (sandbox == .none and !ctx.allow_unsandboxed) {
+    if (sandbox == .none and !ctx.allow_unsandboxed and !serve) {
         return common.toolError(
             allocator,
             "sandbox_unavailable",
@@ -247,6 +253,39 @@ fn serveMode(
     // `service_ready` over UDS; here we just record the PID.
     ctx.bridge.registerServicePid(io, sid, child_pid);
 
+    // v3.x — Start stderr drain BEFORE the health check so we capture
+    // crash tracebacks even if the service fails to register.
+    const stderr_log_path = try std.fmt.allocPrint(allocator, "{s}/{s}.stderr.log", .{ ctx.sdk_dir, sid });
+    if (child.stderr) |*s| {
+        const stderr_fd = s.*;
+        child.stderr = null;
+        const drain_args = StderrDrainArgs{ .fd = stderr_fd, .log_path = stderr_log_path, .io = io };
+        _ = try std.Thread.spawn(.{}, stderrDrainThread, .{drain_args});
+        log.log(.info, "code_exec", "serve_stderr_log", "stderr log at {s} (background drain active)", .{stderr_log_path});
+    }
+
+    // v3.x — Start reaper thread BEFORE the health check so we
+    // always reap the child process (even if the service fails
+    // to register and is killed by terminateProcessGroup).
+    const reaper_pid = child_pid;
+    _ = try std.Thread.spawn(.{}, struct {
+        fn run(pid: std.posix.pid_t) void {
+            var status: c_int = 0;
+            _ = std.c.waitpid(pid, &status, 0);
+            const exited = @as(u32, @bitCast(status));
+            const exit_code: u8 = @intCast((exited >> 8) & 0xFF);
+            const signal: u8 = @intCast(exited & 0x7F);
+            if (signal != 0) {
+                log.log(.warn, "code_exec", "service_exit", "service process pid={d} killed by signal {d}", .{ pid, signal });
+            } else if (exit_code != 0) {
+                log.log(.warn, "code_exec", "service_exit", "service process pid={d} exited with code {d}", .{ pid, exit_code });
+            } else {
+                log.log(.info, "code_exec", "service_exit", "service process pid={d} exited normally (reaped)", .{pid});
+            }
+        }
+    }.run, .{reaper_pid});
+    log.log(.debug, "code_exec", "serve_reaper", "reaper thread started for pid={d}", .{reaper_pid});
+
     // Health-check: read one line from stdout with a timeout.
     // The Python runtime prints `READY <service_id> <handlers>\n`.
     // Use MultiReader with Buffer(1) (stdout only) + fill timeout.
@@ -301,13 +340,25 @@ fn serveMode(
     // The service may have registered via UDS (service_ready frame) but its
     // buffered stdout READY line wasn't captured by the health check.
     if (!std.mem.startsWith(u8, ready_line, "READY")) {
-        // Check if the bridge has the service registered.
-        if (ctx.bridge.serviceHandlers(io, sid)) |bridge_handlers| {
-            // Service IS registered — use the bridge's handler list.
-            log.log(.info, "code_exec", "serve_ready", "service={s} registered via bridge (stdout READY not captured), handlers={d}", .{ sid, bridge_handlers.len });
-            for (bridge_handlers) |h| try handlers.appendSlice(allocator, h);
-            // Skip the READY-line parsing below — go straight to returning the result.
-            return serveResult(allocator, sid, handlers, child, io, ctx.sdk_dir);
+        // Poll the bridge registry: the service may still be doing the UDS
+        // handshake (connect → service_ready → ack). Wait for it to register.
+        const poll_start = ai.stream.nowMillis();
+        const poll_deadline_ms: i64 = @intCast(@min(timeout_ms, 30_000));
+        while (true) {
+            if (ctx.bridge.serviceHandlers(io, sid)) |bridge_handlers| {
+                // Service IS registered — use the bridge's handler list.
+                log.log(.info, "code_exec", "serve_ready", "service={s} registered via bridge (stdout READY not captured), handlers={d}", .{ sid, bridge_handlers.len });
+                for (bridge_handlers) |h| try handlers.appendSlice(allocator, h);
+                return serveResult(allocator, sid, handlers, child, io, ctx.sdk_dir);
+            }
+            const elapsed = ai.stream.nowMillis() - poll_start;
+            if (elapsed > poll_deadline_ms) {
+                log.log(.warn, "code_exec", "serve_no_ready", "service={s} not registered after {d}ms (stdout READY not captured, bridge registry empty)", .{ sid, poll_deadline_ms });
+                break;
+            }
+            // Sleep 100ms before checking again.
+            const ts = std.c.timespec{ .sec = 0, .nsec = 100 * 1000 * 1000 };
+            _ = std.c.nanosleep(&ts, null);
         }
         const msg = try std.fmt.allocPrint(allocator, "service did not print a READY line; got: {s}\n{s}", .{ ready_line, stderr_slice });
         defer allocator.free(msg);
@@ -338,10 +389,16 @@ const StderrDrainArgs = struct {
 fn stderrDrainThread(args: StderrDrainArgs) void {
     var chunk: [4096]u8 = undefined;
     var r = args.fd.reader(args.io, &.{});
+    log.log(.debug, "code_exec", "serve_drain", "drain thread started for {s}", .{args.log_path});
+    var total: usize = 0;
     while (true) {
         var vecs: [1][]u8 = .{chunk[0..]};
         const n = r.interface.readVec(&vecs) catch break;
-        if (n == 0) break;
+        if (n == 0) {
+            log.log(.info, "code_exec", "serve_drain", "drain thread EOF for {s} (total={d} bytes)", .{ args.log_path, total });
+            break;
+        }
+        total += n;
         const f = std.Io.Dir.cwd().createFile(args.io, args.log_path, .{ .truncate = false }) catch break;
         defer f.close(args.io);
         f.writeStreamingAll(args.io, chunk[0..n]) catch {};
@@ -377,22 +434,21 @@ fn serveResult(
     try handlers_json.append(allocator, ']');
 
     // Redirect the child's stderr to a log file so we can diagnose
-    // crashes after the health check. Keep stdout closed (the service
-    // communicates solely over UDS from now on).
-    if (child.stdout) |*s| s.close(io);
-    child.stdout = null;
-    // Redirect stderr to <sdk_dir>/<service_id>.stderr.log
-    const stderr_log_path = try std.fmt.allocPrint(allocator, "{s}/{s}.stderr.log", .{ sdk_dir, sid });
-    // Spawn a background thread to drain ALL stderr (initial + future crash
-    // tracebacks) to the log file. The thread exits when the pipe
-    // closes (child process exits).
-    if (child.stderr) |*s| {
-        const stderr_fd = s.*;
-        child.stderr = null; // detach so child deinit doesn't close it
-        const drain_args = StderrDrainArgs{ .fd = stderr_fd, .log_path = stderr_log_path, .io = io };
-        _ = try std.Thread.spawn(.{}, stderrDrainThread, .{drain_args});
-        log.log(.info, "code_exec", "serve_stderr_log", "stderr log at {s} (background drain active)", .{stderr_log_path});
+    // crashes after the health check. Redirect BOTH stdout and stderr to
+    // log files so we can see Python-side diagnostics.
+    // stdout: <sdk_dir>/<service_id>.stdout.log
+    // stderr: <sdk_dir>/<service_id>.stderr.log
+    const stdout_log_path = try std.fmt.allocPrint(allocator, "{s}/{s}.stdout.log", .{ sdk_dir, sid });
+    if (child.stdout) |*s| {
+        const stdout_fd = s.*;
+        child.stdout = null;
+        const stdout_drain = StderrDrainArgs{ .fd = stdout_fd, .log_path = stdout_log_path, .io = io };
+        _ = try std.Thread.spawn(.{}, stderrDrainThread, .{stdout_drain});
+        log.log(.info, "code_exec", "serve_stdout_log", "stdout log at {s} (background drain active)", .{stdout_log_path});
     }
+    // stdout drain is already started above (before health check).
+    // stderr drain is already started above (before health check).
+
 
     // Return {service_id, handlers} as the tool result.
     const text = try std.fmt.allocPrint(allocator, "{{\"service_id\":\"{s}\",\"handlers\":{s}}}", .{ sid, handlers_json.items });

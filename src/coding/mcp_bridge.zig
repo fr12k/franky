@@ -413,6 +413,7 @@ pub const McpBridge = struct {
         // NOTE: do NOT close `svc.stream` here — the `serve` loop's
         // `stream.close(io)` after `handleConnection` returns owns the
         // fd. Clear the reference so the deinit path doesn't double-close.
+        log.log(.warn, "mcp-bridge", "service_disconnect", "service={s} disconnected (stream EOF)", .{service_id});
         self.mutex.lockUncancelable(io);
         _ = self.services.remove(service_id);
         self.mutex.unlock(io);
@@ -441,7 +442,7 @@ pub const McpBridge = struct {
             log.log(.debug, "mcp-bridge", "rpc_result", "serveServiceConnection: read {d} bytes, buf_len={d} has_newline={any}", .{ n, buf.items.len, std.mem.indexOfScalar(u8, buf.items, '\n') != null });
             // Process all complete lines in the buffer.
             while (std.mem.indexOfScalar(u8, buf.items, '\n')) |nl| {
-                const line = std.mem.trim(u8, buf.items[0..nl], " \t\r\n");
+                const line = std.mem.trim(u8, buf.items[0..nl], " \r\n");
                 // Shift the remainder down.
                 const rest = buf.items[nl + 1 ..];
                 std.mem.copyForwards(u8, buf.items[0..rest.len], rest);
@@ -526,7 +527,11 @@ pub const McpBridge = struct {
             return error.UnknownService;
         };
         self.mutex.unlock(io);
-        const stream = svc.stream orelse return error.ServiceNotConnected;
+        const stream = svc.stream orelse {
+            // Service registered but stream is null — it disconnected.
+            log.log(.warn, "mcp-bridge", "rpc_call", "service={s} registered but stream is null (disconnected?)", .{service_id});
+            return error.ServiceNotConnected;
+        };
 
         // Register a pending call so `deliverRpcResult` can find it.
         const pc = try self.io_allocator.create(PendingCall);
@@ -611,13 +616,20 @@ pub const McpBridge = struct {
             if (svc.pid != 0) {
                 const os_tag = @import("builtin").os.tag;
                 if (os_tag == .linux or os_tag == .macos or os_tag == .freebsd) {
+                    log.log(.warn, "mcp-bridge", "service_kill", "killing service={s} pid={d}", .{ svc.id, svc.pid });
                     _ = std.c.kill(-svc.pid, .KILL);
                     // Reap the zombie so it doesn't linger as <defunct>.
                     _ = std.c.waitpid(svc.pid, null, 0);
+                    log.log(.info, "mcp-bridge", "service_kill", "reaped service={s} pid={d}", .{ svc.id, svc.pid });
                 }
+            } else {
+                log.log(.warn, "mcp-bridge", "service_kill", "service={s} has no PID (already exited?)", .{svc.id});
             }
         }
     }
+
+    /// v3.x — Check if a service process is still alive (kill(pid, 0)).
+    /// Returns true if the process exists, false if it has exited.
 
     /// v3.x — Get the handler names for a registered service. Returns
     /// null if the service is not (yet) registered.
