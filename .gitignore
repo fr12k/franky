@@ -10,6 +10,9 @@ memory.db-wal
 franky-box.db
 franky-box.db-shm
 franky-box.db-wal
-franky-box.db-journaltest_orelse.o
+sessions
 test_compile
 test_getsym
+# Renderer files copied from the a2ui dependency by build.zig
+test/web/a2ui-renderer.js
+test/web/a2ui-presenter.js

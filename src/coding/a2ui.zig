@@ -27,6 +27,25 @@
 //! read/broadcast. `broadcast_fn` is invoked WITHOUT the mutex held.
 
 const std = @import("std");
+const a2ui_mod = @import("a2ui");
+
+// Re-export module functions used by external callers.
+pub const deepCopy = a2ui_mod.deepCopy;
+pub const freeCopy = a2ui_mod.freeCopy;
+pub const assets = a2ui_mod.assets;
+
+// Internal aliases for validation functions delegated to the module.
+const validateComponents = a2ui_mod.validateComponents;
+const validateTableData = a2ui_mod.validateTableData;
+const validateGraph = a2ui_mod.validateGraph;
+const mergeJson = a2ui_mod.mergeJson;
+const pointerAppendString = a2ui_mod.pointerAppendString;
+const validBoundPointer = a2ui_mod.validBoundPointer;
+const validSingleBinding = a2ui_mod.validSingleBinding;
+const validEditableBinding = a2ui_mod.validEditableBinding;
+const validateDynamicString = a2ui_mod.validateDynamicString;
+const known_components = a2ui_mod.known_components;
+const tableBinding = a2ui_mod.table.tableBinding;
 
 pub const surface_id = "main";
 
@@ -165,19 +184,23 @@ pub const Session = struct {
             const comps = uc.object.get("components") orelse
                 return try validationError(allocator, "VALIDATION_FAILED", "/updateComponents/components", "missing components array");
             if (comps != .array) return try validationError(allocator, "VALIDATION_FAILED", "/updateComponents/components", "components must be an array");
-            if (try validateComponents(a, comps.array.items)) |err_msg| return try allocator.dupe(u8, err_msg);
+            if (try validateComponents(a, a, comps.array.items)) |err_msg| return try allocator.dupe(u8, err_msg);
 
-            // Full-replace mutation under lock. Rebind so the copy
-            // (and later freeCopy) sees a plainly-mutable Value.
-            const comps_mut: std.json.Value = comps;
-            const copy = try deepCopy(self.allocator, comps_mut);
+            if (try validateGraph(a, a, &.{}, comps.array.items)) |err_msg| return try allocator.dupe(u8, err_msg);
+
             self.mutex.lockUncancelable(self.io);
-            const surf = try self.surfaceLocked(sid);
-            if (surf.state) |*s| freeCopy(self.allocator, s.*);
-            surf.state = copy;
-            self.version += 1;
-            const ver = self.version;
-            self.mutex.unlock(self.io);
+            const ver = locked: {
+                defer self.mutex.unlock(self.io);
+                const model = if (self.surfaces.getPtr(sid)) |surf| surf.data_model else .null;
+                if (try validateTableData(a, a, comps.array.items, model, null)) |err_msg|
+                    return try allocator.dupe(u8, err_msg);
+                const surf = try self.surfaceLocked(sid);
+                const copy = try deepCopy(self.allocator, comps);
+                if (surf.state) |*s| freeCopy(self.allocator, s.*);
+                surf.state = copy;
+                self.version += 1;
+                break :locked self.version;
+            };
             try self.broadcast(allocator, "updateComponents", env, ver);
             return null;
         }
@@ -194,11 +217,17 @@ pub const Session = struct {
             if (data != .object) return try validationError(allocator, "VALIDATION_FAILED", "/updateDataModel/data", "data must be an object");
 
             self.mutex.lockUncancelable(self.io);
-            const surf = try self.surfaceLocked(sid);
-            try mergeJson(self.allocator, &surf.data_model, data);
-            self.version += 1;
-            const ver = self.version;
-            self.mutex.unlock(self.io);
+            const ver = locked: {
+                defer self.mutex.unlock(self.io);
+                const surf = try self.surfaceLocked(sid);
+                if (surf.state) |state| {
+                    if (try validateTableData(a, a, state.array.items, surf.data_model, data)) |err_msg|
+                        return try allocator.dupe(u8, err_msg);
+                }
+                try mergeJson(self.allocator, &surf.data_model, data);
+                self.version += 1;
+                break :locked self.version;
+            };
             try self.broadcast(allocator, "updateDataModel", env, ver);
             return null;
         }
@@ -217,30 +246,38 @@ pub const Session = struct {
             };
             const path_v = adm.object.get("path") orelse
                 return try validationError(allocator, "VALIDATION_FAILED", "/appendDataModel/path", "missing path (JSON pointer to a string)");
-            if (path_v != .string or path_v.string.len == 0 or path_v.string[0] != '/')
-                return try validationError(allocator, "VALIDATION_FAILED", "/appendDataModel/path", "path must be an absolute JSON pointer (\"/...\")");
+            if (path_v != .string or path_v.string.len == 0 or path_v.string[0] != '/' or
+                !validBoundPointer(path_v.string))
+                return try validationError(allocator, "VALIDATION_FAILED", "/appendDataModel/path", "path must be a valid absolute JSON pointer (\"/...\") without prototype-chain segments");
             const delta_v = adm.object.get("delta") orelse
                 return try validationError(allocator, "VALIDATION_FAILED", "/appendDataModel/delta", "missing delta string");
             if (delta_v != .string)
                 return try validationError(allocator, "VALIDATION_FAILED", "/appendDataModel/delta", "delta must be a string");
 
             self.mutex.lockUncancelable(self.io);
-            const surf = try self.surfaceLocked(sid);
-            // Convert internal append errors into an LLM-facing
-            // validation error so the model can self-correct instead
-            // of breaking the tool call (spec: prompt–generate–validate).
-            pointerAppendString(self.allocator, &surf.data_model, path_v.string, delta_v.string) catch |e| {
-                self.mutex.unlock(self.io);
-                return try validationError(allocator, "VALIDATION_FAILED", "/appendDataModel/path", switch (e) {
-                    error.TypeMismatch => "path points at a non-string value",
-                    error.InvalidPath => "path traverses into a non-object value",
-                    error.PathTooDeep => "path exceeds the maximum depth",
-                    else => "failed to append at path",
-                });
+            const ver = locked: {
+                defer self.mutex.unlock(self.io);
+                const surf = try self.surfaceLocked(sid);
+                if (surf.state) |state| for (state.array.items) |c| {
+                    const table = tableBinding(c) orelse continue;
+                    if (std.mem.startsWith(u8, path_v.string, table) and
+                        (path_v.string.len == table.len or path_v.string[table.len] == '/'))
+                        return validationError(allocator, "VALIDATION_FAILED", "/appendDataModel/path", "use updateDataModel to set DataTable rows");
+                };
+                // Convert internal append errors into an LLM-facing
+                // validation error so the model can self-correct instead
+                // of breaking the tool call (spec: prompt–generate–validate).
+                pointerAppendString(self.allocator, &surf.data_model, path_v.string, delta_v.string) catch |e| {
+                    return try validationError(allocator, "VALIDATION_FAILED", "/appendDataModel/path", switch (e) {
+                        error.TypeMismatch => "path points at a non-string value",
+                        error.InvalidPath => "path traverses into a non-object value",
+                        error.PathTooDeep => "path exceeds the maximum depth",
+                        else => "failed to append at path",
+                    });
+                };
+                self.version += 1;
+                break :locked self.version;
             };
-            self.version += 1;
-            const ver = self.version;
-            self.mutex.unlock(self.io);
             try self.broadcast(allocator, "appendDataModel", env, ver);
             return null;
         }
@@ -427,16 +464,22 @@ pub const Session = struct {
         if (parsed.value != .array)
             return try validationError(allocator, "VALIDATION_FAILED", "/components", "components must be an array");
 
-        if (try validateComponents(a, parsed.value.array.items)) |err_msg|
+        if (try validateComponents(a, a, parsed.value.array.items)) |err_msg|
             return try allocator.dupe(u8, err_msg);
 
         self.mutex.lockUncancelable(self.io);
-        const surf = try self.surfaceLocked(surface_id);
-        try upsertListLocked(self, surf, parsed.value.array.items);
-        self.version += 1;
-        const ver = self.version;
-        const payload = try std.json.Stringify.valueAlloc(allocator, surf.state.?, .{});
-        self.mutex.unlock(self.io);
+        const ver, const payload = locked: {
+            defer self.mutex.unlock(self.io);
+            const surf = try self.surfaceLocked(surface_id);
+            const existing = if (surf.state) |state| state.array.items else &.{};
+            if (try validateGraph(a, a, existing, parsed.value.array.items)) |err_msg|
+                return try allocator.dupe(u8, err_msg);
+            if (try validateTableData(a, a, parsed.value.array.items, surf.data_model, null)) |err_msg|
+                return try allocator.dupe(u8, err_msg);
+            try upsertListLocked(self, surf, parsed.value.array.items);
+            self.version += 1;
+            break :locked .{ self.version, try std.json.Stringify.valueAlloc(allocator, surf.state.?, .{}) };
+        };
         defer allocator.free(payload);
 
         const env = try std.fmt.allocPrint(allocator, "{{\"updateComponents\":{{\"surfaceId\":\"{s}\",\"components\":{s}}}}}", .{ surface_id, payload });
@@ -508,6 +551,48 @@ pub const Session = struct {
         const env = try std.fmt.allocPrint(allocator, "{{\"updateComponents\":{{\"surfaceId\":\"{s}\",\"components\":{s}}}}}", .{ surface_id, payload orelse "[]" });
         defer allocator.free(env);
         try self.broadcastRaw(allocator, "updateComponents", env, ver);
+    }
+
+    /// Server-side guard for `/a2ui/action`: under the surface
+    /// mutex, verify that `sid` + `source_cid` refer to a present
+    /// Button component whose `action.event.name` equals `name`.
+    /// Returns true when the button exists and the action name
+    /// matches; false when the surface is absent, the component is
+    /// missing / not a Button, or the action name has changed.
+    ///
+    /// This is a staleness guard — it rejects actions whose button
+    /// was removed or whose action name was changed by a newer
+    /// `updateComponents` batch. It is NOT authorization and NOT
+    /// anti-replay: a matching id + name can still be stale relative
+    /// to a newer render the client hasn't applied yet.
+    pub fn buttonActionMatches(
+        self: *Session,
+        sid: []const u8,
+        source_cid: []const u8,
+        name: []const u8,
+    ) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const surf = self.surfaces.getPtr(sid) orelse return false;
+        const state = surf.state orelse return false;
+        if (state != .array) return false;
+        for (state.array.items) |c| {
+            if (c != .object) continue;
+            const id_v = c.object.get("id") orelse continue;
+            if (id_v != .string or !std.mem.eql(u8, id_v.string, source_cid)) continue;
+            // Found the component — must be a Button.
+            const comp_v = c.object.get("component") orelse return false;
+            if (comp_v != .string or !std.mem.eql(u8, comp_v.string, "Button")) return false;
+            // Must have an action.event.name matching `name`.
+            const act = c.object.get("action") orelse return false;
+            if (act != .object) return false;
+            const ev = act.object.get("event") orelse return false;
+            if (ev != .object) return false;
+            const name_v = ev.object.get("name") orelse return false;
+            if (name_v != .string) return false;
+            return std.mem.eql(u8, name_v.string, name);
+        }
+        return false;
     }
 
     fn containsId(ids: []const []const u8, id: []const u8) bool {
@@ -601,184 +686,6 @@ fn a2uiSurfaceId(allocator: std.mem.Allocator, obj: std.json.Value, base_path: [
 
 // ─── validation ─────────────────────────────────────────────────
 
-const known_components = [_][]const u8{ "Column", "Row", "Text", "Button", "TextField", "CheckBox", "Card", "ToolCall", "CodeBlock", "Diff", "ThinkingBlock", "StreamingText" };
-
-fn isKnownComponent(name: []const u8) bool {
-    for (known_components) |k| if (std.mem.eql(u8, k, name)) return true;
-    return false;
-}
-
-/// Validate a component batch (adjacency list). Returns an allocated
-/// LLM-facing error string on failure, null on success. Checks:
-///   - each entry: object with string `id` + known `component`
-///   - ids unique
-///   - every child reference resolves to a defined id
-///   - dynamic strings: string OR {"@path": "..."} (@call rejected)
-fn validateComponents(a: std.mem.Allocator, items: []const std.json.Value) !?[]u8 {
-    var ids = std.StringHashMap(void).init(a);
-    defer ids.deinit();
-
-    // Pass 1: shape + id collection.
-    for (items, 0..) |c, i| {
-        const path_prefix = try std.fmt.allocPrint(a, "/components/{d}", .{i});
-        if (c != .object)
-            return try validationError(a, "VALIDATION_FAILED", path_prefix, "component must be an object");
-        const id_v = c.object.get("id") orelse
-            return try validationError(a, "VALIDATION_FAILED", path_prefix, "component missing \"id\"");
-        if (id_v != .string or id_v.string.len == 0)
-            return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/id", .{path_prefix}), "id must be a non-empty string");
-        const gop = try ids.getOrPut(id_v.string);
-        if (gop.found_existing)
-            return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/id", .{path_prefix}), "duplicate component id");
-        const comp_v = c.object.get("component") orelse
-            return try validationError(a, "VALIDATION_FAILED", path_prefix, "component missing \"component\" type");
-        if (comp_v != .string)
-            return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/component", .{path_prefix}), "component type must be a string");
-        if (!isKnownComponent(comp_v.string))
-            return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/component", .{path_prefix}), try std.fmt.allocPrint(a, "unknown component \"{s}\" — catalog: Column, Row, Text, Button, TextField, CheckBox, Card, ToolCall, CodeBlock, Diff, ThinkingBlock, StreamingText", .{comp_v.string}));
-    }
-
-    // Pass 2: structural references + per-type prop validation.
-    // Child references must be id strings; a reference may point at a
-    // component defined outside this batch (upsert semantics — the
-    // host-side permission projection and incremental updates rely on
-    // it). The renderer ignores dangling ids at render time.
-    for (items, 0..) |c, i| {
-        const path_prefix = try std.fmt.allocPrint(a, "/components/{d}", .{i});
-        const comp = c.object.get("component").?.string;
-
-        if (c.object.get("children")) |ch| {
-            if (ch != .array)
-                return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/children", .{path_prefix}), "children must be an array of component ids (template ChildLists are not supported)");
-            for (ch.array.items, 0..) |kid, k| {
-                if (kid != .string)
-                    return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/children/{d}", .{ path_prefix, k }), "child reference must be a component id string");
-            }
-        }
-        if (c.object.get("child")) |ch| {
-            if (ch != .string)
-                return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/child", .{path_prefix}), "child must be a component id string");
-        }
-
-        if (std.mem.eql(u8, comp, "Text")) {
-            const t = c.object.get("text") orelse
-                return try validationError(a, "VALIDATION_FAILED", path_prefix, "Text component requires \"text\"");
-            if (try validateDynamicString(a, t, try std.fmt.allocPrint(a, "{s}/text", .{path_prefix}))) |e| return e;
-        } else if (std.mem.eql(u8, comp, "Button")) {
-            const t = c.object.get("label") orelse
-                return try validationError(a, "VALIDATION_FAILED", path_prefix, "Button component requires \"label\"");
-            if (try validateDynamicString(a, t, try std.fmt.allocPrint(a, "{s}/label", .{path_prefix}))) |e| return e;
-            if (c.object.get("action")) |act| {
-                if (act != .object)
-                    return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/action", .{path_prefix}), "action must be an object");
-                const ev = act.object.get("event") orelse
-                    return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/action", .{path_prefix}), "PoC supports only action.event (functionCall is not supported)");
-                if (ev != .object)
-                    return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/action/event", .{path_prefix}), "action.event must be an object");
-                const name = ev.object.get("name") orelse
-                    return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/action/event/name", .{path_prefix}), "action.event requires \"name\"");
-                if (name != .string or name.string.len == 0)
-                    return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/action/event/name", .{path_prefix}), "action.event.name must be a non-empty string");
-            }
-        } else if (std.mem.eql(u8, comp, "TextField")) {
-            const l = c.object.get("label") orelse
-                return try validationError(a, "VALIDATION_FAILED", path_prefix, "TextField component requires \"label\"");
-            if (try validateDynamicString(a, l, try std.fmt.allocPrint(a, "{s}/label", .{path_prefix}))) |e| return e;
-            const v = c.object.get("value") orelse
-                return try validationError(a, "VALIDATION_FAILED", path_prefix, "TextField component requires \"value\" ({\"@path\": \"/...\"} two-way binding)");
-            if (v != .object or v.object.get("@path") == null)
-                return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/value", .{path_prefix}), "TextField.value must be a {\"@path\": \"/...\"} binding (two-way binding requires a data path)");
-        } else if (std.mem.eql(u8, comp, "CheckBox")) {
-            const l = c.object.get("label") orelse
-                return try validationError(a, "VALIDATION_FAILED", path_prefix, "CheckBox component requires \"label\"");
-            if (try validateDynamicString(a, l, try std.fmt.allocPrint(a, "{s}/label", .{path_prefix}))) |e| return e;
-            const v = c.object.get("checked") orelse
-                return try validationError(a, "VALIDATION_FAILED", path_prefix, "CheckBox component requires \"checked\" (boolean or {\"@path\": \"/...\"} two-way binding)");
-            switch (v) {
-                .bool => {},
-                .object => {
-                    if (v.object.get("@path") == null)
-                        return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/checked", .{path_prefix}), "CheckBox.checked object must be a {\"@path\": \"/...\"} binding (@call is not supported)");
-                },
-                else => return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/checked", .{path_prefix}), "CheckBox.checked must be a boolean or a {\"@path\": \"/...\"} binding"),
-            }
-        } else if (std.mem.eql(u8, comp, "Card")) {
-            if (c.object.get("title")) |t|
-                if (try validateDynamicString(a, t, try std.fmt.allocPrint(a, "{s}/title", .{path_prefix}))) |e| return e;
-            if (c.object.get("subtitle")) |t|
-                if (try validateDynamicString(a, t, try std.fmt.allocPrint(a, "{s}/subtitle", .{path_prefix}))) |e| return e;
-        } else if (std.mem.eql(u8, comp, "ToolCall")) {
-            // Plan 4.7 franky catalog: a tool invocation card. `name` is
-            // required; the rest are optional. `status` is one of
-            // running|done|error (anything else is a validation error
-            // so a typo can't silently render as "done").
-            const n = c.object.get("name") orelse
-                return try validationError(a, "VALIDATION_FAILED", path_prefix, "ToolCall component requires \"name\"");
-            if (try validateDynamicString(a, n, try std.fmt.allocPrint(a, "{s}/name", .{path_prefix}))) |e| return e;
-            if (c.object.get("args")) |v|
-                if (try validateDynamicString(a, v, try std.fmt.allocPrint(a, "{s}/args", .{path_prefix}))) |e| return e;
-            if (c.object.get("result")) |v|
-                if (try validateDynamicString(a, v, try std.fmt.allocPrint(a, "{s}/result", .{path_prefix}))) |e| return e;
-            if (c.object.get("status")) |s| {
-                if (s != .string)
-                    return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/status", .{path_prefix}), "ToolCall.status must be a string: running | done | error");
-                if (!std.mem.eql(u8, s.string, "running") and
-                    !std.mem.eql(u8, s.string, "done") and
-                    !std.mem.eql(u8, s.string, "error"))
-                    return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/status", .{path_prefix}), "ToolCall.status must be one of: running | done | error");
-            }
-        } else if (std.mem.eql(u8, comp, "CodeBlock")) {
-            const code = c.object.get("code") orelse
-                return try validationError(a, "VALIDATION_FAILED", path_prefix, "CodeBlock component requires \"code\"");
-            if (try validateDynamicString(a, code, try std.fmt.allocPrint(a, "{s}/code", .{path_prefix}))) |e| return e;
-            if (c.object.get("lang")) |v|
-                if (try validateDynamicString(a, v, try std.fmt.allocPrint(a, "{s}/lang", .{path_prefix}))) |e| return e;
-        } else if (std.mem.eql(u8, comp, "Diff")) {
-            // Plan 4.7 franky catalog: a unified-diff view (franky's
-            // edit/write tools emit this as `details_json.diff` in the
-            // unified-diff-v1 format). `diff` is required; `path`
-            // labels the header.
-            const d = c.object.get("diff") orelse
-                return try validationError(a, "VALIDATION_FAILED", path_prefix, "Diff component requires \"diff\" (unified-diff-v1 string)");
-            if (try validateDynamicString(a, d, try std.fmt.allocPrint(a, "{s}/diff", .{path_prefix}))) |e| return e;
-            if (c.object.get("path")) |v|
-                if (try validateDynamicString(a, v, try std.fmt.allocPrint(a, "{s}/path", .{path_prefix}))) |e| return e;
-        } else if (std.mem.eql(u8, comp, "ThinkingBlock")) {
-            const t = c.object.get("text") orelse
-                return try validationError(a, "VALIDATION_FAILED", path_prefix, "ThinkingBlock component requires \"text\"");
-            if (try validateDynamicString(a, t, try std.fmt.allocPrint(a, "{s}/text", .{path_prefix}))) |e| return e;
-            if (c.object.get("collapsed")) |v| {
-                if (v != .bool)
-                    return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/collapsed", .{path_prefix}), "ThinkingBlock.collapsed must be a boolean");
-            }
-        } else if (std.mem.eql(u8, comp, "StreamingText")) {
-            // Plan 7.2: text bound to a data-model path, grown by
-            // appendDataModel deltas (append semantics — the
-            // alternative to chatty per-delta full-string replaces).
-            const p = c.object.get("path") orelse
-                return try validationError(a, "VALIDATION_FAILED", path_prefix, "StreamingText component requires \"path\" (a data-model JSON pointer the renderer binds to)");
-            if (p != .string or p.string.len == 0 or p.string[0] != '/')
-                return try validationError(a, "VALIDATION_FAILED", try std.fmt.allocPrint(a, "{s}/path", .{path_prefix}), "StreamingText.path must be an absolute JSON pointer (\"/...\")");
-        }
-    }
-    return null;
-}
-
-fn validateDynamicString(a: std.mem.Allocator, v: std.json.Value, path: []const u8) !?[]u8 {
-    switch (v) {
-        .string => return null,
-        .object => {
-            if (v.object.get("@call") != null)
-                return try validationError(a, "EXPRESSION_ERROR", path, "@call function bindings are not supported in the PoC");
-            const p = v.object.get("@path") orelse
-                return try validationError(a, "VALIDATION_FAILED", path, "dynamic string must be a plain string or {\"@path\": \"/...\"}");
-            if (p != .string)
-                return try validationError(a, "VALIDATION_FAILED", path, "@path value must be a JSON-pointer string");
-            return null;
-        },
-        else => return try validationError(a, "VALIDATION_FAILED", path, "expected stringOrPath (string or {\"@path\": ...})"),
-    }
-}
 
 fn validationError(a: std.mem.Allocator, code: []const u8, path: []const u8, message: []const u8) !?[]u8 {
     const ErrPayload = struct {
@@ -794,160 +701,6 @@ fn validationError(a: std.mem.Allocator, code: []const u8, path: []const u8, mes
         .path = path,
         .message = message,
     } }, .{});
-}
-
-// ─── JSON helpers ───────────────────────────────────────────────
-
-/// Deep-copy a JSON value onto `allocator`.
-pub fn deepCopy(allocator: std.mem.Allocator, v: std.json.Value) !std.json.Value {
-    return switch (v) {
-        .null, .bool, .integer, .float, .number_string => v,
-        .string => |s| .{ .string = try allocator.dupe(u8, s) },
-        .array => |arr| blk: {
-            var out = try std.json.Array.initCapacity(allocator, arr.items.len);
-            for (arr.items) |item| out.appendAssumeCapacity(try deepCopy(allocator, item));
-            break :blk .{ .array = out };
-        },
-        .object => |obj| blk: {
-            var out: std.json.ObjectMap = .{};
-            try out.ensureTotalCapacity(allocator, obj.count());
-            var it = obj.iterator();
-            while (it.next()) |e| {
-                out.putAssumeCapacity(try allocator.dupe(u8, e.key_ptr.*), try deepCopy(allocator, e.value_ptr.*));
-            }
-            break :blk .{ .object = out };
-        },
-    };
-}
-
-/// Free a deep-copied JSON value (mirrors `deepCopy` allocation).
-pub fn freeCopy(allocator: std.mem.Allocator, v: std.json.Value) void {
-    switch (v) {
-        .null, .bool, .integer, .float, .number_string => {},
-        .string => |s| allocator.free(s),
-        .array => |arr| {
-            var a = arr;
-            for (a.items) |item| freeCopy(allocator, item);
-            a.deinit();
-        },
-        .object => |obj| {
-            var m = obj;
-            var it = m.iterator();
-            while (it.next()) |e| {
-                allocator.free(e.key_ptr.*);
-                freeCopy(allocator, e.value_ptr.*);
-            }
-            m.deinit(allocator);
-        },
-    }
-}
-
-/// Append `delta` to the string at RFC 6901 `path` inside `*root`,
-/// creating intermediate objects and the leaf string as needed.
-/// `~0`/`~1` unescaping per RFC 6901. Errors on a type mismatch
-/// (existing non-string leaf, numeric segment into a non-array).
-fn pointerAppendString(allocator: std.mem.Allocator, root: *std.json.Value, path: []const u8, delta: []const u8) !void {
-    if (root.* != .object) {
-        freeCopy(allocator, root.*);
-        root.* = .{ .object = .{} };
-    }
-    var cur: *std.json.Value = root;
-    var it = std.mem.splitScalar(u8, path[1..], '/');
-    var last_seg: []const u8 = "";
-    var segs: [64][]const u8 = undefined;
-    var n: usize = 0;
-    while (it.next()) |raw| {
-        if (n >= segs.len) return error.PathTooDeep;
-        segs[n] = raw;
-        n += 1;
-    }
-    if (n == 0) return error.InvalidPath;
-    last_seg = segs[n - 1];
-    for (segs[0 .. n - 1]) |raw| {
-        const seg = try unescapeSegment(allocator, raw);
-        defer allocator.free(seg);
-        if (cur.* != .object) return error.InvalidPath;
-        const duped = try allocator.dupe(u8, seg);
-        const gop = try cur.object.getOrPut(allocator, duped);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = .{ .object = .{} };
-        } else {
-            allocator.free(duped); // getOrPut kept the existing key
-            if (gop.value_ptr.* != .object) return error.InvalidPath;
-        }
-        cur = gop.value_ptr;
-    }
-    const seg = try unescapeSegment(allocator, last_seg);
-    defer allocator.free(seg);
-    if (cur.* != .object) return error.InvalidPath;
-    const duped_key = try allocator.dupe(u8, seg);
-    const gop = try cur.object.getOrPut(allocator, duped_key);
-    if (gop.found_existing) {
-        allocator.free(duped_key);
-        if (gop.value_ptr.* != .string) return error.TypeMismatch;
-        const joined = try std.fmt.allocPrint(allocator, "{s}{s}", .{ gop.value_ptr.string, delta });
-        allocator.free(gop.value_ptr.string);
-        gop.value_ptr.* = .{ .string = joined };
-    } else {
-        gop.value_ptr.* = .{ .string = try allocator.dupe(u8, delta) };
-    }
-}
-
-fn unescapeSegment(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
-    // Unescape in place, then shrink so the caller frees the correct
-    // length (safe allocators check the freed slice length against
-    // the allocation size).
-    const buf = try allocator.dupe(u8, raw);
-    var i: usize = 0;
-    var w: usize = 0;
-    while (i < buf.len) : (i += 1) {
-        if (buf[i] == '~' and i + 1 < buf.len) {
-            if (buf[i + 1] == '0') {
-                buf[w] = '~';
-                i += 1;
-            } else if (buf[i + 1] == '1') {
-                buf[w] = '/';
-                i += 1;
-            } else {
-                buf[w] = buf[i];
-            }
-        } else {
-            buf[w] = buf[i];
-        }
-        w += 1;
-    }
-    if (w == buf.len) return buf;
-    return try allocator.realloc(buf, w);
-}
-
-/// Deep-merge `src` into `*dst` (spec updateDataModel semantics:
-/// objects merge recursively, everything else replaces). `dst`
-/// ownership stays with the caller; merged-in values are deep copies.
-fn mergeJson(allocator: std.mem.Allocator, dst: *std.json.Value, src: std.json.Value) !void {
-    if (dst.* == .object and src == .object) {
-        var it = src.object.iterator();
-        while (it.next()) |e| {
-            // NOTE on ownership: getOrPut does NOT consume the key on
-            // the found_existing path, so we always free the fresh
-            // dupe and keep the stored key alive.
-            const duped_key = try allocator.dupe(u8, e.key_ptr.*);
-            const gop = try dst.object.getOrPut(allocator, duped_key);
-            if (gop.found_existing) {
-                allocator.free(duped_key);
-                if (gop.value_ptr.* == .object and e.value_ptr.* == .object) {
-                    try mergeJson(allocator, gop.value_ptr, e.value_ptr.*);
-                } else {
-                    freeCopy(allocator, gop.value_ptr.*);
-                    gop.value_ptr.* = try deepCopy(allocator, e.value_ptr.*);
-                }
-            } else {
-                gop.value_ptr.* = try deepCopy(allocator, e.value_ptr.*);
-            }
-        }
-    } else {
-        freeCopy(allocator, dst.*);
-        dst.* = try deepCopy(allocator, src);
-    }
 }
 
 // ─── system-prompt block ────────────────────────────────────────
@@ -973,18 +726,22 @@ pub const system_prompt_block: []const u8 =
     \\  component list. Components form an adjacency list referenced by `id`; the
     \\  component with `id":"root"` is the tree root.
     \\- `updateDataModel` — `{"updateDataModel":{"surfaceId":"main","data":{...}}}`.
-    \\  Deep-merged into the surface data model. Components reference values via
-    \\  `{"@path": "/json/pointer"}` (RFC 6901).
+    \\  Deep-merged into the server-owned surface model. Use `{"@path":"/server/value"}` for explicit
+    \\  server bindings; `@local` reads browser-only state and never modifies this model.
     \\- `deleteSurface` — `{"deleteSurface":{"surfaceId":"main"}}` clears the UI.
     \\
     \\Catalog (only these components exist):
     \\- `Column` / `Row`: `{"id","component":"Column","children":["<id>",...]}`
     \\- `Card`: `{"id","component":"Card","title":"...","subtitle":"...","children":[...]}`
     \\  (title/subtitle optional; a titled container for grouping content)
-    \\- `Text`: `{"id","component":"Text","text":"..."}` — `text` is a string or `{"@path": "/..."}`
+    \\- `Text`: `{"id","component":"Text","text":"..."}` — text is a string or an explicit `@path` / `@local` binding.
     \\- `Button`: `{"id","component":"Button","label":"...","action":{"event":{"name":"<snake_case>","userMessage":"...","context":{"k":{"@path":"/..."}}}}}`
+    \\  Only explicitly listed values are submitted. Direct `@path` context values resolve against server data at click time; `@local` is not resolved for agent submission.
+    \\- Local-only buttons use `action.local`, distinct from `action.event`; local actions write only under `/local/`, run in the browser, and never send an agent turn. Operations are bounded `increment` and scalar `setPath`; do not combine `local` and `event`.
+    \\- Dynamic Text and `visible` may bind explicitly to server state with `{"@path":"/server/value"}` or client-only state with `{"@local":"/local/value"}`. There is no implicit fallback. `visible` is true only when the resolved value is boolean true.
     \\- `TextField`: `{"id","component":"TextField","label":"...","value":{"@path":"/form/field"}}`
-    \\  (two-way bound: user edits update the local data model; nothing is sent until a Button action fires)
+    \\  (edits update the local model; include the bound path in Button context to submit it.
+    \\  Local edits can be lost on a snapshot or overwritten by a server update.)
     \\- `CheckBox`: `{"id","component":"CheckBox","label":"...","checked":{"@path":"/form/flag"}}`
     \\  (two-way bound boolean; `checked` may also be a literal `true`/`false`)
     \\- `ToolCall`: `{"id","component":"ToolCall","name":"bash","args":"...","result":"...","status":"running|done|error"}`
@@ -996,7 +753,21 @@ pub const system_prompt_block: []const u8 =
     \\  (collapsible reasoning block; `collapsed` optional, default true)
     \\- `StreamingText`: `{"id","component":"StreamingText","path":"/stream/msg"}`
     \\  (text bound to a data-model path; grow it with `appendDataModel`)
+    \\- `DataTable`: `{"id":"root","component":"DataTable","caption":"Results","columns":[{"key":"name","label":"Name"}],"rows":{"@path":"/results/rows"}}`
+    \\  Set rows with `updateDataModel`, e.g. `{"results":{"rows":[{"name":"Example"}]}}`.
+    \\  Up to 12 unique columns and 100 rows; cells are strings (up to 512 bytes), numbers, booleans, or null.
+    \\  Optional `emptyText` defaults to "No results"; optional column `align` is `start`, `center`, or `end`.
+    \\- `Badge`: `{"id":"status","component":"Badge","label":{"@path":"/status/label"},"tone":"info"}`
+    \\  Use for short statuses such as "Ready" or "Failed"; make meaning clear in the label, not just the color.
+    \\  `label` is a nonblank string (at most 128 UTF-8 bytes) or a non-root `@path` binding. Missing or invalid bound labels show an em dash.
+    \\  Optional literal `tone`: `neutral` (default), `info`, `success`, `warning`, or `error`.
+    \\- `Progress`: `{"id":"progress","component":"Progress","label":"Tests running","value":{"@path":"/progress/percent"}}`
+    \\  Use for task progress. Required `label` is a nonblank literal of at most 128 UTF-8 bytes.
+    \\  `value` is a finite percentage from 0 to 100 inclusive, or a non-root `@path` binding. Missing or invalid bound values display indeterminate progress.
     \\
+    \\- `Alert`: `{"id":"msg","component":"Alert","text":"Build failed","tone":"error"}`
+    \\  Use for important messages to the user. Required `text` is a nonblank string (at most 512 UTF-8 bytes) or a single `@path` binding.
+    \\  Optional literal `tone`: `info` (default), `success`, `warning`, or `error`. The text must convey the message; color alone must not carry it.
     \\`appendDataModel` (franky extension for streaming): 
     \\`{"appendDataModel":{"path":"/stream/msg","delta":"..."}}` appends `delta` to
     \\the string at `path` (created when missing). Prefer it over repeated
@@ -1172,6 +943,123 @@ test "applyEnvelope: CheckBox and Card validate" {
     try testing.expect(std.mem.indexOf(u8, err, "CheckBox.checked") != null);
 }
 
+test "applyEnvelope: dynamic props accept explicit server and local bindings only" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+    try expectTestEnvelope(&session, "{\"updateComponents\":{\"components\":[{\"id\":\"t\",\"component\":\"Text\",\"text\":{\"@path\":\"/server/title\"}},{\"id\":\"local\",\"component\":\"Text\",\"text\":{\"@local\":\"/local/title\"}}]}}", null);
+    try expectTestEnvelope(&session, "{\"updateComponents\":{\"components\":[{\"id\":\"bad\",\"component\":\"Text\",\"text\":{\"@path\":\"/server/title\",\"@local\":\"/local/title\"}}]}}", "dynamic value");
+    try expectTestEnvelope(&session, "{\"updateComponents\":{\"components\":[{\"id\":\"badlocal\",\"component\":\"Text\",\"text\":{\"@local\":\"/title\"}}]}}", "@local paths must be under /local/");
+}
+
+test "applyEnvelope: local button actions accept only bounded setPath and increment" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+    const valid = try parse(testing.allocator,
+        \\{"updateComponents":{"components":[
+        \\  {"id":"root","component":"Column","children":["prev","next"]},
+        \\  {"id":"prev","component":"Button","label":"Previous","action":{"local":{"operation":"increment","path":"/local/presentation/currentSlide","delta":-1,"min":0,"max":9}}},
+        \\  {"id":"next","component":"Button","label":"Next","action":{"local":{"operation":"setPath","path":"/local/presentation/currentSlide","value":2}}}
+        \\]}}
+    );
+    defer freeCopy(testing.allocator, valid);
+    try testing.expect((try session.applyEnvelope(testing.allocator, valid)) == null);
+
+    const cases = [_][]const u8{
+        "{\"operation\":\"callRendererFunction\",\"path\":\"/x\"}",
+        "{\"operation\":\"setPath\",\"path\":\"/x\",\"value\":[]}",
+        "{\"operation\":\"setPath\",\"path\":\"/x\",\"value\":1e999}",
+        "{\"operation\":\"increment\",\"path\":\"/x\",\"delta\":1001}",
+        "{\"operation\":\"increment\",\"path\":\"/x\",\"delta\":1,\"eval\":\"no\",\"min\":0,\"max\":9}",
+        "{\"operation\":\"increment\",\"path\":\"/x\"}",
+        "{\"operation\":\"increment\",\"path\":\"/x\",\"min\":5,\"max\":2}",
+        "{\"operation\":\"increment\",\"path\":\"/x\",\"delta\":1}",
+        "{\"operation\":\"increment\",\"path\":\"/__proto__/x\"}",
+    };
+    for (cases) |local_json| {
+        const env = try std.fmt.allocPrint(
+            testing.allocator,
+            "{{\"updateComponents\":{{\"components\":[{{\"id\":\"b\",\"component\":\"Button\",\"label\":\"Go\",\"action\":{{\"local\":{s}}}}}]}}}}",
+            .{local_json},
+        );
+        defer testing.allocator.free(env);
+        const bad = try parse(testing.allocator, env);
+        defer freeCopy(testing.allocator, bad);
+        const err = (try session.applyEnvelope(testing.allocator, bad)).?;
+        defer testing.allocator.free(err);
+        try testing.expect(std.mem.indexOf(u8, err, "VALIDATION_FAILED") != null);
+    }
+
+    const mixed = try parse(testing.allocator,
+        \\{"updateComponents":{"components":[{"id":"b","component":"Button","label":"Go","action":{"event":{"name":"go"},"local":{"operation":"increment","path":"/local/x"}}}]}}
+    );
+    defer freeCopy(testing.allocator, mixed);
+    const mixed_err = (try session.applyEnvelope(testing.allocator, mixed)).?;
+    defer testing.allocator.free(mixed_err);
+    try testing.expect(std.mem.indexOf(u8, mixed_err, "exactly one of event or local") != null);
+}
+
+test "applyEnvelope: visible must be a boolean literal" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+    try expectTestEnvelope(&session, "{\"updateComponents\":{\"components\":[{\"id\":\"x\",\"component\":\"Text\",\"text\":\"ok\",\"visible\":false}]}}", null);
+    try expectTestEnvelope(&session, "{\"updateComponents\":{\"components\":[{\"id\":\"x\",\"component\":\"Text\",\"text\":\"ok\",\"visible\":true}]}}", null);
+    try expectTestEnvelope(&session, "{\"updateComponents\":{\"components\":[{\"id\":\"x\",\"component\":\"Text\",\"text\":\"ok\",\"visible\":{\"@path\":\"/show\"}}]}}", null);
+    try expectTestEnvelope(&session, "{\"updateComponents\":{\"components\":[{\"id\":\"x\",\"component\":\"Text\",\"text\":\"ok\",\"visible\":{\"@local\":\"/local/show\"}}]}}", null);
+    try expectTestEnvelope(&session, "{\"updateComponents\":{\"components\":[{\"id\":\"x\",\"component\":\"Text\",\"text\":\"ok\",\"visible\":{\"@local\":\"/show\"}}]}}", "visible must be a boolean or a single @path/@local");
+}
+
+test "applyEnvelope: TextField, CheckBox and button context reject malformed bindings" {
+    const cases = [_]struct { body: []const u8, expect: []const u8 }{
+        .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":{\"@path\":\"form/name\"}}", .expect = "TextField.value" },
+        .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":{\"@path\":\"/\"}}", .expect = "TextField.value" },
+        .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":{\"@path\":\"/a~2b\"}}", .expect = "TextField.value" },
+        .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":{\"@local\":\"/form/name\"}}", .expect = "TextField.value" },
+        .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":{\"@path\":\"/__proto__/polluted\"}}", .expect = "TextField.value" },
+        .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":{\"@path\":\"/safe/constructor/x\"}}", .expect = "TextField.value" },
+        .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":{\"@path\":\"/a\",\"extra\":1}}", .expect = "TextField.value" },
+        .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":\"x\"}", .expect = "TextField.value" },
+        .{ .body = "{\"id\":\"cb\",\"component\":\"CheckBox\",\"label\":\"L\",\"checked\":{\"@path\":\"\"}}", .expect = "CheckBox.checked" },
+        .{ .body = "{\"id\":\"cb\",\"component\":\"CheckBox\",\"label\":\"L\",\"checked\":{\"@call\":\"x\"}}", .expect = "CheckBox.checked" },
+        .{ .body = "{\"id\":\"b\",\"component\":\"Button\",\"label\":\"B\",\"action\":{\"event\":{\"name\":\"go\",\"userMessage\":5}}}", .expect = "userMessage" },
+        .{ .body = "{\"id\":\"b\",\"component\":\"Button\",\"label\":\"B\",\"action\":{\"event\":{\"name\":\"go\",\"context\":[]}}}", .expect = "context" },
+        .{ .body = "{\"id\":\"b\",\"component\":\"Button\",\"label\":\"B\",\"action\":{\"event\":{\"name\":\"go\",\"context\":{\"k\":{\"@path\":\"form/k\"}}}}}", .expect = "context binding" },
+        .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":{\"@local\":\"/local/name\",\"@path\":\"/name\"}}", .expect = "TextField.value" },
+        .{ .body = "{\"id\":\"cb\",\"component\":\"CheckBox\",\"label\":\"L\",\"checked\":{\"@local\":\"/local/ok\",\"@path\":\"/ok\"}}", .expect = "CheckBox.checked" },
+        .{ .body = "{\"id\":\"t\",\"component\":\"TextField\",\"label\":\"L\",\"value\":{\"@local\":\"/local/name\",\"@path\":\"/name\"}}", .expect = "TextField.value" },
+    };
+    for (cases, 0..) |case, case_index| {
+        var session = Session.init(testing.allocator, undefined);
+        defer session.deinit();
+        const env = try std.fmt.allocPrint(testing.allocator, "{{\"updateComponents\":{{\"components\":[{s}]}}}}", .{case.body});
+        defer testing.allocator.free(env);
+        const t = try parse(testing.allocator, env);
+        defer freeCopy(testing.allocator, t);
+        const maybe_err = try session.applyEnvelope(testing.allocator, t);
+        if (maybe_err) |err| {
+            defer testing.allocator.free(err);
+            try testing.expect(std.mem.indexOf(u8, err, case.expect) != null);
+        } else {
+            std.debug.print("unexpectedly accepted malformed binding test case {d}: {s}\\n", .{ case_index, case.body });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Valid single-key bindings and literal context values still pass.
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+    const ok = try parse(testing.allocator,
+        \\{"updateComponents":{"components":[
+        \\  {"id":"root","component":"Column","children":["t","cb","b"]},
+        \\  {"id":"t","component":"TextField","label":"L","value":{"@path":"/form/name"}},
+        \\  {"id":"cb","component":"CheckBox","label":"L","checked":{"@path":"/form/ok"}},
+        \\  {"id":"local","component":"TextField","label":"Local","value":{"@local":"/local/form/name"}},
+        \\  {"id":"b","component":"Button","label":"B","action":{"event":{"name":"go","userMessage":"hi","context":{"name":{"@path":"/form/name"},"n":3,"lit":{"nested":true}}}}}
+        \\]}}
+    );
+    defer freeCopy(testing.allocator, ok);
+    try testing.expect((try session.applyEnvelope(testing.allocator, ok)) == null);
+}
+
 test "applyEnvelope: ToolCall and CodeBlock validate (plan 4.7 franky catalog)" {
     var session = Session.init(testing.allocator, undefined);
     defer session.deinit();
@@ -1284,6 +1172,11 @@ test "applyEnvelope: StreamingText validates path; appendDataModel grows the str
     const e2 = (try session.applyEnvelope(testing.allocator, notstr)).?;
     defer testing.allocator.free(e2);
     try testing.expect(std.mem.indexOf(u8, e2, "delta must be a string") != null);
+    const unsafe_path = try parse(testing.allocator, "{\"appendDataModel\":{\"path\":\"/__proto__/polluted\",\"delta\":\"x\"}}");
+    defer freeCopy(testing.allocator, unsafe_path);
+    const unsafe_err = (try session.applyEnvelope(testing.allocator, unsafe_path)).?;
+    defer testing.allocator.free(unsafe_err);
+    try testing.expect(std.mem.indexOf(u8, unsafe_err, "prototype-chain") != null);
 }
 
 test "pointerAppendString: RFC 6901 escapes" {
@@ -1427,4 +1320,356 @@ test "deepCopy + freeCopy round-trip" {
     );
     defer freeCopy(testing.allocator, t);
     // leak detection via testing.allocator is the assertion
+}
+
+test "component graph rejection preserves state for replacements and host upserts" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+    const initial = try parse(testing.allocator,
+        \\{"updateComponents":{"components":[{"id":"root","component":"Column","children":["late"]}]}}
+    );
+    defer freeCopy(testing.allocator, initial);
+    try testing.expect((try session.applyEnvelope(testing.allocator, initial)) == null);
+    const version = session.currentVersion();
+    const before = try session.renderSnapshotJson(testing.allocator);
+    defer testing.allocator.free(before);
+
+    const cycle = try parse(testing.allocator,
+        \\{"updateComponents":{"components":[{"id":"root","component":"Column","children":["root"]}]}}
+    );
+    defer freeCopy(testing.allocator, cycle);
+    const replace_err = (try session.applyEnvelope(testing.allocator, cycle)).?;
+    defer testing.allocator.free(replace_err);
+    try testing.expect(std.mem.indexOf(u8, replace_err, "cycle") != null);
+
+    const upsert_err = (try session.upsertComponents(testing.allocator,
+        \\[{"id":"late","component":"Row","children":["root"]}]
+    )).?;
+    defer testing.allocator.free(upsert_err);
+    try testing.expect(std.mem.indexOf(u8, upsert_err, "cycle") != null);
+    try testing.expectEqual(version, session.currentVersion());
+    const after = try session.renderSnapshotJson(testing.allocator);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
+}
+
+test "component graph accepts the depth boundary and rejects excess depth" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var items: [a2ui_mod.limits.max_component_depth + 1]std.json.Value = undefined;
+    for (&items, 0..) |*item, i| {
+        item.* = try parse(a, try std.fmt.allocPrint(a,
+            \\{{"id":"n{d}","component":"Column","children":["n{d}"]}}
+        , .{ i, i + 1 }));
+    }
+    try testing.expect((try validateGraph(a, a, &.{}, items[0..a2ui_mod.limits.max_component_depth])) == null);
+    const err = (try validateGraph(a, a, &.{}, &items)).?;
+    try testing.expect(std.mem.indexOf(u8, err, "exceeds 32 levels") != null);
+}
+
+test "buttonActionMatches: stale HTTP request after button replacement is rejected" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+
+    // Initial surface with a save button.
+    const seed = try parse(testing.allocator,
+        \\{"updateComponents":{"surfaceId":"main","components":[
+        \\  {"id":"root","component":"Column","children":["save_btn"]},
+        \\  {"id":"save_btn","component":"Button","label":"Save","action":{"event":{"name":"save_name","userMessage":"Saved"}}}
+        \\]}}
+    );
+    defer freeCopy(testing.allocator, seed);
+    try testing.expect((try session.applyEnvelope(testing.allocator, seed)) == null);
+
+    // The button exists and the action name matches.
+    try testing.expect(session.buttonActionMatches("main", "save_btn", "save_name"));
+
+    // Replace the button with a different id (model re-rendered).
+    const replace = try parse(testing.allocator,
+        \\{"updateComponents":{"surfaceId":"main","components":[
+        \\  {"id":"root","component":"Column","children":["submit_btn"]},
+        \\  {"id":"submit_btn","component":"Button","label":"Submit","action":{"event":{"name":"submit_form","userMessage":"Submitted"}}}
+        \\]}}
+    );
+    defer freeCopy(testing.allocator, replace);
+    try testing.expect((try session.applyEnvelope(testing.allocator, replace)) == null);
+
+    // A stale HTTP request referencing the old button id is rejected.
+    try testing.expect(!session.buttonActionMatches("main", "save_btn", "save_name"));
+    // The new button is accepted.
+    try testing.expect(session.buttonActionMatches("main", "submit_btn", "submit_form"));
+}
+
+test "buttonActionMatches: changed action name on the same button is rejected" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+
+    const seed = try parse(testing.allocator,
+        \\{"updateComponents":{"surfaceId":"main","components":[
+        \\  {"id":"root","component":"Column","children":["btn"]},
+        \\  {"id":"btn","component":"Button","label":"Go","action":{"event":{"name":"do_thing","userMessage":"Doing"}}}
+        \\]}}
+    );
+    defer freeCopy(testing.allocator, seed);
+    try testing.expect((try session.applyEnvelope(testing.allocator, seed)) == null);
+    try testing.expect(session.buttonActionMatches("main", "btn", "do_thing"));
+
+    // Model re-renders the same button id with a different action name.
+    const changed = try parse(testing.allocator,
+        \\{"updateComponents":{"surfaceId":"main","components":[
+        \\  {"id":"btn","component":"Button","label":"Go","action":{"event":{"name":"do_other","userMessage":"Other"}}}
+        \\]}}
+    );
+    defer freeCopy(testing.allocator, changed);
+    try testing.expect((try session.applyEnvelope(testing.allocator, changed)) == null);
+
+    // The old action name is no longer valid.
+    try testing.expect(!session.buttonActionMatches("main", "btn", "do_thing"));
+    // The new action name matches.
+    try testing.expect(session.buttonActionMatches("main", "btn", "do_other"));
+}
+
+test "buttonActionMatches: surface deletion rejects matching action" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+
+    const seed = try parse(testing.allocator,
+        \\{"updateComponents":{"surfaceId":"main","components":[
+        \\  {"id":"root","component":"Column","children":["btn"]},
+        \\  {"id":"btn","component":"Button","label":"Go","action":{"event":{"name":"do_thing","userMessage":"Doing"}}}
+        \\]}}
+    );
+    defer freeCopy(testing.allocator, seed);
+    try testing.expect((try session.applyEnvelope(testing.allocator, seed)) == null);
+    try testing.expect(session.buttonActionMatches("main", "btn", "do_thing"));
+
+    // Delete the surface.
+    const del = try parse(testing.allocator, "{\"deleteSurface\":{\"surfaceId\":\"main\"}}");
+    defer freeCopy(testing.allocator, del);
+    try testing.expect((try session.applyEnvelope(testing.allocator, del)) == null);
+
+    // The action is rejected — the surface (and its components) are gone.
+    try testing.expect(!session.buttonActionMatches("main", "btn", "do_thing"));
+}
+
+test "buttonActionMatches: matching current button returns true" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+
+    const seed = try parse(testing.allocator,
+        \\{"updateComponents":{"surfaceId":"main","components":[
+        \\  {"id":"root","component":"Column","children":["btn"]},
+        \\  {"id":"btn","component":"Button","label":"Go","action":{"event":{"name":"do_thing","userMessage":"Doing"}}}
+        \\]}}
+    );
+    defer freeCopy(testing.allocator, seed);
+    try testing.expect((try session.applyEnvelope(testing.allocator, seed)) == null);
+
+    // Exact match — present Button, matching action name.
+    try testing.expect(session.buttonActionMatches("main", "btn", "do_thing"));
+    // Wrong surface id is rejected.
+    try testing.expect(!session.buttonActionMatches("panel", "btn", "do_thing"));
+    // Wrong source component id is rejected.
+    try testing.expect(!session.buttonActionMatches("main", "nope", "do_thing"));
+    // Wrong action name is rejected.
+    try testing.expect(!session.buttonActionMatches("main", "btn", "do_other"));
+    // A non-Button component id is rejected.
+    try testing.expect(!session.buttonActionMatches("main", "root", "do_thing"));
+}
+
+fn expectTestEnvelope(session: *Session, json: []const u8, expected_error: ?[]const u8) !void {
+    const input = try parse(testing.allocator, json);
+    defer freeCopy(testing.allocator, input);
+    const prev = session.currentVersion();
+    const result = try session.applyEnvelope(testing.allocator, input);
+    defer if (result) |msg| testing.allocator.free(msg);
+    if (expected_error) |message| {
+        try testing.expect(result != null);
+        try testing.expect(std.mem.indexOf(u8, result.?, message) != null);
+        try testing.expectEqual(prev, session.currentVersion());
+    } else {
+        try testing.expect(result == null);
+        try testing.expectEqual(prev + 1, session.currentVersion());
+    }
+}
+
+test "Badge validates literal and bound labels and the closed tone enum" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+    const prefix = "{\"updateComponents\":{\"components\":[{\"id\":\"status\",\"component\":\"Badge\"";
+    const suffix = "}]}}";
+    try expectTestEnvelope(&session, prefix ++ ",\"label\":\"Ready\"" ++ suffix, null);
+    const max_utf8 = comptime blk: {
+        var bytes: [128]u8 = undefined;
+        for (0..64) |i| @memcpy(bytes[i * 2 ..][0..2], "é");
+        break :blk bytes;
+    };
+    const over_utf8 = max_utf8 ++ "é";
+    const over_path: [512]u8 = @splat('a');
+    try expectTestEnvelope(&session, prefix ++ ",\"label\":\"" ++ max_utf8 ++ "\"" ++ suffix, null);
+    for ([_][]const u8{ "neutral", "info", "success", "warning", "error" }) |tone| {
+        const json = try std.fmt.allocPrint(testing.allocator, "{s},\"label\":{{\"@path\":\"/a~1b/~0status\"}},\"tone\":\"{s}\"{s}", .{ prefix, tone, suffix });
+        defer testing.allocator.free(json);
+        try expectTestEnvelope(&session, json, null);
+    }
+    try expectTestEnvelope(&session, "{\"updateDataModel\":{\"data\":{\"a/b\":{\"~status\":false}}}}", null);
+
+    try expectTestEnvelope(&session, prefix ++ suffix, "/components/0/label");
+    inline for (.{
+        "null",                                 "true",                     "\"  \\t\"",                  "\"" ++ over_utf8 ++ "\"",
+        "{\"@path\":\"/\"}",                    "{\"@path\":\"no-slash\"}", "{\"@path\":\"/invalid~3\"}", "{\"@path\":\"/label\",\"fallback\":\"Ready\"}",
+        "{\"@path\":\"/" ++ over_path ++ "\"}",
+    }) |bad_label| {
+        try expectTestEnvelope(&session, prefix ++ ",\"label\":" ++ bad_label ++ suffix, "/components/0/label");
+    }
+    inline for (.{ "null", "\"purple\"", "{\"@path\":\"/tone\"}" }) |bad_tone| {
+        try expectTestEnvelope(&session, prefix ++ ",\"label\":\"Ready\",\"tone\":" ++ bad_tone ++ suffix, "/components/0/tone");
+    }
+}
+
+test "Alert validates literal and bound text and the closed tone enum" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+    const prefix = "{\"updateComponents\":{\"components\":[{\"id\":\"msg\",\"component\":\"Alert\"";
+    const suffix = "}]}}";
+    try expectTestEnvelope(&session, prefix ++ ",\"text\":\"Build failed\"" ++ suffix, null);
+    try expectTestEnvelope(&session, prefix ++ ",\"text\":{\"@path\":\"/status/message\"}" ++ suffix, null);
+    for ([_][]const u8{ "info", "success", "warning", "error" }) |tone| {
+        const json = try std.fmt.allocPrint(testing.allocator, "{s},\"text\":\"Done\",\"tone\":\"{s}\"{s}", .{ prefix, tone, suffix });
+        defer testing.allocator.free(json);
+        try expectTestEnvelope(&session, json, null);
+    }
+    // Missing text is rejected.
+    try expectTestEnvelope(&session, prefix ++ suffix, "/components/0/text");
+    // Blank text is rejected.
+    try expectTestEnvelope(&session, prefix ++ ",\"text\":\"  \"" ++ suffix, "/components/0/text");
+    // Invalid tone is rejected.
+    try expectTestEnvelope(&session, prefix ++ ",\"text\":\"ok\",\"tone\":\"neutral\"" ++ suffix, "/components/0/tone");
+    try expectTestEnvelope(&session, prefix ++ ",\"text\":\"ok\",\"tone\":\"purple\"" ++ suffix, "/components/0/tone");
+}
+
+test "dynamic strings reject values exceeding the 16384 byte limit" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+    const prefix = "{\"updateComponents\":{\"components\":[{\"id\":\"t\",\"component\":\"Text\",\"text\":";
+    const suffix = "}]}}";
+    // 16384 bytes is accepted.
+    const ok_text: [16384]u8 = @splat('x');
+    const ok_json = try std.fmt.allocPrint(testing.allocator, "{s}\"{s}\"{s}", .{ prefix, ok_text, suffix });
+    defer testing.allocator.free(ok_json);
+    try expectTestEnvelope(&session, ok_json, null);
+    // 16385 bytes is rejected.
+    const long_text: [16385]u8 = @splat('x');
+    const long_json = try std.fmt.allocPrint(testing.allocator, "{s}\"{s}\"{s}", .{ prefix, long_text, suffix });
+    defer testing.allocator.free(long_json);
+    try expectTestEnvelope(&session, long_json, "16384 byte limit");
+}
+
+test "Progress validates labels and literal or bound percentages" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+    const prefix = "{\"updateComponents\":{\"components\":[{\"id\":\"root\",\"component\":\"Progress\"";
+    const suffix = "}]}}";
+    for ([_][]const u8{ "0", "100", "12.5", "1e2", "{\"@path\":\"/task~1name/percent\"}" }) |value| {
+        const json = try std.fmt.allocPrint(testing.allocator, "{s},\"label\":\"Tests\",\"value\":{s}{s}", .{ prefix, value, suffix });
+        defer testing.allocator.free(json);
+        try expectTestEnvelope(&session, json, null);
+    }
+    try expectTestEnvelope(&session, "{\"updateDataModel\":{\"data\":{\"task/name\":{\"percent\":false}}}}", null);
+    try expectTestEnvelope(&session, prefix ++ ",\"value\":0" ++ suffix, "/components/0/label");
+    inline for (.{ "null", "\" \\t\"", "{\"@path\":\"/label\"}" }) |label| {
+        try expectTestEnvelope(&session, prefix ++ ",\"label\":" ++ label ++ ",\"value\":0" ++ suffix, "/components/0/label");
+    }
+    const long_label: [129]u8 = @splat('x');
+    try expectTestEnvelope(&session, prefix ++ ",\"label\":\"" ++ long_label ++ "\",\"value\":0" ++ suffix, "/components/0/label");
+    try expectTestEnvelope(&session, prefix ++ ",\"label\":\"Tests\"" ++ suffix, "/components/0/value");
+    inline for (.{ "-1", "100.01", "1e999", "true", "null", "\"50\"", "[]", "{\"@path\":\"/\"}", "{\"@path\":\"/bad~2\"}", "{\"@path\":\"/a\",\"extra\":true}" }) |value| {
+        try expectTestEnvelope(&session, prefix ++ ",\"label\":\"Tests\",\"value\":" ++ value ++ suffix, "/components/0/value");
+    }
+}
+
+test "DataTable validates existing and merged bound data without mutating on rejection" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+    const table =
+        \\{"updateComponents":{"components":[{"id":"root","component":"DataTable","caption":"Results","columns":[{"key":"x","label":"X"}],"rows":{"@path":"/group~1a/0/rows"}}]}}
+    ;
+    try expectTestEnvelope(&session, "{\"updateDataModel\":{\"data\":{\"group/a\":[{\"rows\":[false]}]}}}", null);
+    try expectTestEnvelope(&session, table, "row must be an object");
+    try expectTestEnvelope(&session, "{\"updateDataModel\":{\"data\":{\"group/a\":[{\"rows\":[{\"x\":12345678901234567890},{\"x\":false},{\"x\":null},{}]}]}}}", null);
+    try expectTestEnvelope(&session, table, null);
+    try expectTestEnvelope(&session, "{\"updateDataModel\":{\"data\":{\"group/a\":[{\"rows\":[{\"x\":{}}]}]}}}", "DataTable cell");
+    try expectTestEnvelope(&session, "{\"updateDataModel\":{\"data\":{\"group/a\":[{\"rows\":[{\"x\":1e999}]}]}}}", "finite number");
+    try expectTestEnvelope(&session, "{\"updateDataModel\":{\"data\":{\"unrelated\":true}}}", null);
+    const snap = try session.renderSnapshotJson(testing.allocator);
+    defer testing.allocator.free(snap);
+    try testing.expect(std.mem.indexOf(u8, snap, "12345678901234567890") != null);
+    try expectTestEnvelope(&session, "{\"updateDataModel\":{\"data\":{\"group/a\":null}}}", null);
+    try expectTestEnvelope(&session, "{\"appendDataModel\":{\"path\":\"/group~1a/0/rows\",\"delta\":\"bad\"}}", "use updateDataModel");
+}
+
+test "DataTable rejects invalid shape and enforces row and cell bounds" {
+    var session = Session.init(testing.allocator, undefined);
+    defer session.deinit();
+    const format = "{{\"updateComponents\":{{\"components\":[{{\"id\":\"root\",\"component\":\"DataTable\",\"caption\":{s},\"columns\":{s},\"rows\":{s}}}]}}}}";
+    const cols = "[{\"key\":\"x\",\"label\":\"X\"}]";
+    const rows = "{\"@path\":\"/rows\"}";
+    for ([_]struct { []const u8, []const u8, []const u8, []const u8 }{
+        .{ "null", cols, rows, "/caption" },
+        .{ "\"Results\"", "[]", rows, "/columns" },
+        .{ "\"Results\"", "[{\"key\":\"x\",\"label\":\"X\"},{\"key\":\"x\",\"label\":\"Y\"}]", rows, "duplicate column key" },
+        .{ "\"Results\"", cols, "{\"@path\":\"/bad~2\"}", "/rows" },
+    }) |case| {
+        const input = try std.fmt.allocPrint(testing.allocator, format, .{ case[0], case[1], case[2] });
+        defer testing.allocator.free(input);
+        try expectTestEnvelope(&session, input, case[3]);
+    }
+    try expectTestEnvelope(&session, std.fmt.comptimePrint(format, .{ "\"Results\"", cols, rows }), null);
+    const repeated_rows = comptime blk: {
+        var bytes: [300]u8 = undefined;
+        for (0..100) |i| @memcpy(bytes[i * 3 ..][0..3], "{},");
+        break :blk bytes;
+    };
+    const long_cell: [513]u8 = @splat('x');
+    try expectTestEnvelope(&session, "{\"updateDataModel\":{\"data\":{\"rows\":[" ++ repeated_rows[0..297] ++ "{}]}}}", null);
+    try expectTestEnvelope(&session, "{\"updateDataModel\":{\"data\":{\"rows\":[" ++ repeated_rows ++ "{}]}}}", "at most 100");
+    try expectTestEnvelope(&session, "{\"updateDataModel\":{\"data\":{\"rows\":[{\"x\":\"" ++ long_cell ++ "\"}]}}}", "512 UTF-8 bytes");
+}
+
+test "a2ui module: validateComponents agrees with franky local copy" {
+    const a = testing.allocator;
+    const cases = [_][]const u8{
+        "[{\"id\":\"root\",\"component\":\"Column\",\"children\":[\"t\"]},{\"id\":\"t\",\"component\":\"Text\",\"text\":\"hello\"}]",
+        "[{\"id\":\"x\",\"component\":\"MadeUp\"}]",
+        "[{\"id\":\"x\",\"component\":\"Text\",\"text\":\"a\"},{\"id\":\"x\",\"component\":\"Text\",\"text\":\"b\"}]",
+        "[{\"id\":\"msg\",\"component\":\"Alert\",\"text\":\"ok\",\"tone\":\"bad\"}]",
+    };
+    for (cases) |json| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+
+        var p = try std.json.parseFromSlice(std.json.Value, scratch, json, .{});
+        defer p.deinit();
+        const items = p.value.array.items;
+
+        // Local copy (franky's internal validator) — uses scratch arena.
+        const local_err = try validateComponents(scratch, scratch, items);
+
+        // Module copy (external a2ui-zig package) — error strings on result_alloc.
+        const mod_err = try a2ui_mod.validateComponents(a, scratch, items);
+        if (mod_err) |e| a.free(e);
+
+        // Both must agree: either both pass (null) or both fail (non-null).
+        if (local_err == null and mod_err != null) return error.TestUnexpectedResult;
+        if (local_err != null and mod_err == null) return error.TestUnexpectedResult;
+    }
+}
+
+test "a2ui module: known_components matches franky local copy" {
+    try testing.expectEqual(a2ui_mod.known_components.len, known_components.len);
+    for (a2ui_mod.known_components, 0..) |mod_comp, i| {
+        try testing.expectEqualStrings(mod_comp, known_components[i]);
+    }
 }
