@@ -11,11 +11,15 @@
     },
     .dependencies = .{
         .a2ui = .{
-            // v0.1.1 — standalone A2UI catalog, validator, renderer, and tests.
-            // Adds assets.zig with @embedFile exports for renderer JS/CSS/presenter
-            // (files moved into src/renderer/ for path compatibility).
-            .url = "https://github.com/fr12k/franky-a2ui/archive/refs/tags/v0.1.1.tar.gz",
-            .hash = "a2ui-0.1.0-8YSbskYAAgB8aqCo4nioJqWM1jJxpp1mgJjXEHsQymt9",
+            // v0.3.2 — Phase 5: @checks, @call functions, @metadata, @accessibility,
+            // @catalogId, template ChildLists, action.functionCall.
+            // 14 Basic Catalog functions (required, regex, length, numeric, email,
+            // formatString/Number/Currency/Date, pluralize, openUrl, and/or/not, @index).
+            // Renderer fixes: @checks evaluation, @accessibility ARIA, openUrl,
+            // ChoicePicker filter, @path /local/ fallback, Button check error feedback.
+            // Backward compatible — renderer accepts old and new property names.
+            .url = "https://github.com/fr12k/franky-a2ui/archive/refs/tags/v0.3.2.tar.gz",
+            .hash = "a2ui-0.3.0-8YSbspv0AwBc96NBQHalOCZLqRgYr1AYPL59C6iMtz44",
         },
         .zompress = .{
             .url = "https://github.com/fr12k/zompress/archive/refs/tags/v0.1.2.tar.gz",

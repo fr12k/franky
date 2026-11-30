@@ -49,9 +49,13 @@ pub fn tool(session: *a2ui_mod.Session) at.AgentTool {
             "than prose. Always send the complete component list for the part of the UI " ++
             "you manage in updateComponents. Catalog: Column, Row, Text, Button, TextField, " ++
             "CheckBox, Card, ToolCall, CodeBlock, Diff, ThinkingBlock, StreamingText, " ++
-            "DataTable, Badge, Progress, Alert. Buttons support local setPath/increment actions under /local; " ++
+            "DataTable, Badge, Progress, Alert, Image, Icon, Video, AudioPlayer, List, Divider, " ++
+            "Tabs, Modal, ChoicePicker, Slider, DateTimeInput. " ++
+            "Buttons support local setPath/increment actions under /local; " ++
             "dynamic props may bind with @path (server model) or @local (client-only model), including visible. " ++
-            "Local model values are never sent to the agent unless explicitly included in an event context.",
+            "Local model values are never sent to the agent unless explicitly included in an event context. " ++
+            "Phase 5: @call function bindings (14 Basic Catalog functions), @checks validation arrays on checkable components, " ++
+            "@accessibility ARIA attributes, @metadata extensions, @catalogId overrides, template ChildLists, action.functionCall.",
         .parameters_json = parameters_json,
         .execution_mode = .sequential,
         .ctx = @ptrCast(session),
@@ -166,7 +170,7 @@ test "a2ui_render: tool description advertises the complete renderer catalog" {
     var session = a2ui_mod.Session.init(testing.allocator, undefined);
     defer session.deinit();
     const t = tool(&session);
-    for ([_][]const u8{ "DataTable", "Badge", "Progress", "Alert", "StreamingText", "ThinkingBlock", "local setPath/increment", "@local", "visible", "never sent to the agent" }) |component| {
+    for ([_][]const u8{ "DataTable", "Badge", "Progress", "Alert", "StreamingText", "ThinkingBlock", "Image", "Icon", "Video", "AudioPlayer", "List", "Divider", "Tabs", "Modal", "ChoicePicker", "Slider", "DateTimeInput", "local setPath/increment", "@local", "visible", "never sent to the agent" }) |component| {
         try testing.expect(std.mem.indexOf(u8, t.description, component) != null);
     }
 }
