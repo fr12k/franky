@@ -157,7 +157,7 @@ fn execute(
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
     try env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
-    try env.put("PYTHONPATH", ctx.sdk_dir);
+    try env.put("PYTHONPATH", try std.fmt.allocPrint(aa, "{s}:{s}", .{ ctx.workspace_root, ctx.sdk_dir }));
     try env.put("FRANKY_MCP_TOKEN", ctx.bridge.token_hex);
     try env.put("FRANKY_MCP_SOCKET", ctx.bridge.socket_path);
     try env.put("TMPDIR", "/tmp");
