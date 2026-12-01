@@ -127,7 +127,7 @@ fn execute(
     const sandbox: Sandbox = if (serve) blk: {
         // For serve:true, use .none unless explicitly forced.
         // This makes the Python process run directly (no bwrap) so
-        // stdout/stderr go to the log files and debugging is easier.
+        // debugging is easier.
         break :blk .none;
     } else try detectSandbox(io);
 
@@ -181,36 +181,65 @@ fn execute(
         .clock = .awake,
     } };
 
+    // v3.x — For serve:true mode, redirect the child's stderr directly to a
+    // log file via StdIo.file (dup2'd to fd 2 in the child). This eliminates
+    // Python writes to its real fd 2, the OS appends to the file, and we can
+    // read it back on error. No pipe buffer, no drain thread, no race.
+    var stderr_log_file: ?std.Io.File = null;
+    var stderr_log_path_owned: ?[]const u8 = null;
+    if (serve) {
+        const sid_for_log = serve_sid.?;
+        stderr_log_path_owned = try std.fmt.allocPrint(allocator, "{s}/{s}.stderr.log", .{ ctx.sdk_dir, sid_for_log });
+        stderr_log_file = std.Io.Dir.cwd().createFile(io, stderr_log_path_owned.?, .{ .truncate = true, .read = true }) catch |err| {
+            log.log(.warn, "code_exec", "serve_spawn", "failed to create stderr log {s}: {s}", .{ stderr_log_path_owned.?, @errorName(err) });
+            return common.toolError(allocator, "serve_spawn_failed", "could not create stderr log file");
+        };
+        log.log(.info, "code_exec", "serve_stderr_log", "stderr log at {s} (file redirect)", .{stderr_log_path_owned.?});
+    }
+
     var child = std.process.spawn(io, .{
         .argv = argv,
         .cwd = .{ .path = ctx.workspace_root },
         .environ_map = &env,
         .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
+        .stdout = if (serve) .ignore else .pipe,
+        .stderr = if (stderr_log_file) |f| .{ .file = f } else .pipe,
         .pgid = 0,
     }) catch |err| switch (err) {
         error.FileNotFound => {
             logMissingPython();
+            if (stderr_log_file) |f| f.close(io);
             return common.toolError(
                 allocator,
                 "code_exec_python_missing",
                 "Python 3 is required to run code_exec but was not found in PATH. Install Python 3 (python3) in this environment and retry.",
             );
         },
-        error.AccessDenied, error.PermissionDenied => return common.toolError(allocator, "access_denied", "cannot execute python3"),
-        else => |e| return common.toolError(allocator, "code_exec_spawn_failed", @errorName(e)),
+        error.AccessDenied, error.PermissionDenied => {
+            if (stderr_log_file) |f| f.close(io);
+            return common.toolError(allocator, "access_denied", "cannot execute python3");
+        },
+        else => |e| {
+            if (stderr_log_file) |f| f.close(io);
+            return common.toolError(allocator, "code_exec_spawn_failed", @errorName(e));
+        },
     };
+    // The child has its own dup2'd copy of the stderr log fd; close ours.
+    if (stderr_log_file) |f| {
+        f.close(io);
+        stderr_log_file = null;
+    }
     const child_pid = child.id orelse return common.toolError(allocator, "code_exec_spawn_failed", "spawned process has no PID");
 
-    // v3.x — serve:true: register the service, health-check via stdout,
-    // and return {service_id, handlers}. The child stays alive for the
-    // session; the bridge's killServices tears it down on deinit.
+    // v3.x — serve:true: poll the bridge registry until the service
+    // registers via UDS, then return {service_id, handlers}. The child
+    // stays alive for the session; the bridge's killServices tears it down
+    // on deinit.
     if (serve) {
-        return try serveMode(allocator, io, ctx, &child, child_pid, serve_sid, timeout_ms);
+        return try serveMode(allocator, io, ctx, &child, child_pid, serve_sid, timeout_ms, stderr_log_path_owned.?);
     }
 
-    defer terminateProcessGroup(&child, child_pid, io);
+    defer terminateProcessGroup(&child, child_pid, io, false);
 
     const result = collectOutput(allocator, io, &child, timeout) catch |err| switch (err) {
         error.StreamTooLong => return common.toolError(allocator, "code_exec_output_too_large", "output exceeded 8 MiB cap; redirect to a file or print less"),
@@ -223,17 +252,27 @@ fn execute(
     return try formatResult(allocator, ctx, result);
 }
 
+/// Read the service's stderr log file (the child's stderr is redirected
+/// directly to this file at spawn time via StdIo.file). Surfaces compile
+/// errors / tracebacks in the tool error returned to the model.
+/// Best-effort: returns "" on any error.
+fn readStderrLog(allocator: std.mem.Allocator, io: std.Io, log_path: []const u8) []const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, log_path, allocator, .limited(64 * 1024)) catch
+        return "";
+}
+
 /// v3.x — serve:true mode. The child is a long-lived Python service that
 /// connects to the UDS bridge, sends `service_ready`, and loops on
 /// `rpc_call` frames. We do NOT wait for it to exit; instead we:
 ///   1. Register the PID + service_id in the bridge.
-///   2. Health-check: read one line from stdout (the Python runtime prints
-///      `READY <service_id> <handler1>,<handler2>\n` after binding).
+///   2. Poll the bridge registry until the service registers via UDS
+///      (the `service_ready` frame is the real health signal).
 ///   3. Return `{service_id, handlers}` as JSON to the model.
 ///
-/// The child's stdout/stderr pipes are closed after the health-check line —
-/// the service communicates solely over UDS from then on. The bridge's
-/// `killServices` tears down the process group on session end.
+/// The child's stderr is redirected directly to a log file at spawn time
+/// (StdIo.file). If the service fails to register, we read that log file
+/// and include the Python traceback / compile error in the tool error.
+/// The bridge's `killServices` tears down the process group on session end.
 fn serveMode(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -242,31 +281,21 @@ fn serveMode(
     child_pid: std.posix.pid_t,
     serve_sid: ?[]const u8,
     timeout_ms: u64,
+    stderr_log_path: []const u8,
 ) !at.ToolResult {
-    // The service_id was already minted in execute() and set as
-    // FRANKY_SERVICE_ID in the child env. Use it here.
     const sid = serve_sid orelse return common.toolError(allocator, "serve_no_id", "internal error: serve_sid is null");
     errdefer allocator.free(sid);
 
+    // Kill any stale service with the same ID from a previous serve:true call.
+    // This prevents the bridge from routing rpc_call frames to an old, dead
+    // connection while the new process is still starting up.
+    ctx.bridge.killService(io, sid);
+
     // Register the PID so the bridge can kill the process group on teardown.
-    // The service entry itself is created when the Python runtime sends
-    // `service_ready` over UDS; here we just record the PID.
     ctx.bridge.registerServicePid(io, sid, child_pid);
 
-    // v3.x — Start stderr drain BEFORE the health check so we capture
-    // crash tracebacks even if the service fails to register.
-    const stderr_log_path = try std.fmt.allocPrint(allocator, "{s}/{s}.stderr.log", .{ ctx.sdk_dir, sid });
-    if (child.stderr) |*s| {
-        const stderr_fd = s.*;
-        child.stderr = null;
-        const drain_args = StderrDrainArgs{ .fd = stderr_fd, .log_path = stderr_log_path, .io = io };
-        _ = try std.Thread.spawn(.{}, stderrDrainThread, .{drain_args});
-        log.log(.info, "code_exec", "serve_stderr_log", "stderr log at {s} (background drain active)", .{stderr_log_path});
-    }
-
-    // v3.x — Start reaper thread BEFORE the health check so we
-    // always reap the child process (even if the service fails
-    // to register and is killed by terminateProcessGroup).
+    // Start reaper thread so we always reap the child (even if it crashes
+    // before registering and gets killed by terminateProcessGroup).
     const reaper_pid = child_pid;
     _ = try std.Thread.spawn(.{}, struct {
         fn run(pid: std.posix.pid_t) void {
@@ -286,133 +315,53 @@ fn serveMode(
     }.run, .{reaper_pid});
     log.log(.debug, "code_exec", "serve_reaper", "reaper thread started for pid={d}", .{reaper_pid});
 
-    // Health-check: read one line from stdout with a timeout.
-    // The Python runtime prints `READY <service_id> <handlers>\n`.
-    // Use MultiReader with Buffer(1) (stdout only) + fill timeout.
-    var mr_buf: std.Io.File.MultiReader.Buffer(1) = undefined;
-    var mr: std.Io.File.MultiReader = undefined;
-    mr.init(allocator, io, mr_buf.toStreams(), &.{child.stdout.?});
-    defer mr.deinit();
-    const out_r = mr.reader(0);
-
-    const deadline: std.Io.Timeout = .{ .duration = .{
-        .raw = std.Io.Duration.fromMilliseconds(@intCast(@min(timeout_ms, 10_000))),
-        .clock = .awake,
-    } };
-
-    // Fill until we have a newline or timeout.
-    while (mr.fill(64, deadline)) |_| {
-        if (std.mem.indexOfScalar(u8, out_r.buffered(), '\n') != null) break;
-    } else |err| switch (err) {
-        error.EndOfStream => {},
-        error.Timeout => {
-            terminateProcessGroup(child, child_pid, io);
-            return common.toolError(allocator, "serve_timeout", "service did not print READY line within 10s; check that the script calls runtime.serve()");
-        },
-        else => |e| {
-            terminateProcessGroup(child, child_pid, io);
-            return common.toolError(allocator, "serve_health_check_failed", @errorName(e));
-        },
-    }
-
-    const stdout_bytes = out_r.buffered();
-    const nl_idx = std.mem.indexOfScalar(u8, stdout_bytes, '\n') orelse stdout_bytes.len;
-    const ready_line = std.mem.trim(u8, stdout_bytes[0..nl_idx], " \t\r\n");
-
-    // Capture any stderr for diagnostics (non-blocking drain).
-    var stderr_slice: []const u8 = "";
-    if (child.stderr) |*s| {
-        var stderr_chunk: [4096]u8 = undefined;
-        var stderr_r = s.reader(io, &.{});
-        while (true) {
-            var svecs: [1][]u8 = .{stderr_chunk[0..]};
-            const sn = stderr_r.interface.readVec(&svecs) catch break;
-            if (sn == 0) break;
-            // best-effort: just keep what we can, discard on cap
-            if (sn > 0) stderr_slice = stderr_chunk[0..sn];
-            break; // one read is enough for diagnostics
-        }
-    }
-
-    var handlers: std.ArrayList(u8) = .empty;
-    defer handlers.deinit(allocator);
-    // If no READY line was received, check the bridge registry as a fallback.
-    // The service may have registered via UDS (service_ready frame) but its
-    // buffered stdout READY line wasn't captured by the health check.
-    if (!std.mem.startsWith(u8, ready_line, "READY")) {
-        // Poll the bridge registry: the service may still be doing the UDS
-        // handshake (connect → service_ready → ack). Wait for it to register.
-        const poll_start = ai.stream.nowMillis();
-        const poll_deadline_ms: i64 = @intCast(@min(timeout_ms, 30_000));
-        while (true) {
-            if (ctx.bridge.serviceHandlers(io, sid)) |bridge_handlers| {
-                // Service IS registered — use the bridge's handler list.
-                log.log(.info, "code_exec", "serve_ready", "service={s} registered via bridge (stdout READY not captured), handlers={d}", .{ sid, bridge_handlers.len });
-                for (bridge_handlers) |h| try handlers.appendSlice(allocator, h);
-                return serveResult(allocator, sid, handlers, child, io, ctx.sdk_dir);
-            }
-            const elapsed = ai.stream.nowMillis() - poll_start;
-            if (elapsed > poll_deadline_ms) {
-                log.log(.warn, "code_exec", "serve_no_ready", "service={s} not registered after {d}ms (stdout READY not captured, bridge registry empty)", .{ sid, poll_deadline_ms });
-                break;
-            }
-            // Sleep 100ms before checking again.
-            const ts = std.c.timespec{ .sec = 0, .nsec = 100 * 1000 * 1000 };
-            _ = std.c.nanosleep(&ts, null);
-        }
-        const msg = try std.fmt.allocPrint(allocator, "service did not print a READY line; got: {s}\n{s}", .{ ready_line, stderr_slice });
-        defer allocator.free(msg);
-        terminateProcessGroup(child, child_pid, io);
-        return common.toolError(allocator, "serve_no_ready", msg);
-    }
-
-    // Parse the READY line: `READY <service_id> <handler1>,<handler2>`.
-    if (std.mem.startsWith(u8, ready_line, "READY ")) {
-        const rest = ready_line["READY ".len..];
-        // <service_id> <handlers>
-        if (std.mem.indexOfScalar(u8, rest, ' ')) |sp| {
-            const parsed_handlers = rest[sp + 1 ..];
-            try handlers.appendSlice(allocator, parsed_handlers);
-        }
-    }
-    return try serveResult(allocator, sid, handlers, child, io, ctx.sdk_dir);
-}
-
-/// Background thread that drains the service's stderr to a log file.
-/// Captures crash tracebacks after the health check.
-const StderrDrainArgs = struct {
-    fd: std.Io.File,
-    log_path: []const u8,
-    io: std.Io,
-};
-
-fn stderrDrainThread(args: StderrDrainArgs) void {
-    var chunk: [4096]u8 = undefined;
-    var r = args.fd.reader(args.io, &.{});
-    log.log(.debug, "code_exec", "serve_drain", "drain thread started for {s}", .{args.log_path});
-    var total: usize = 0;
+    // Poll the bridge registry until the service registers via UDS
+    // (service_ready frame) or the timeout expires. The service_ready frame
+    // is the real health signal — if the script has a compile error or
+    // crashes before serve(), the bridge never sees the frame.
+    const poll_start = ai.stream.nowMillis();
+    const poll_deadline_ms: i64 = @intCast(@min(timeout_ms, 30_000));
     while (true) {
-        var vecs: [1][]u8 = .{chunk[0..]};
-        const n = r.interface.readVec(&vecs) catch break;
-        if (n == 0) {
-            log.log(.info, "code_exec", "serve_drain", "drain thread EOF for {s} (total={d} bytes)", .{ args.log_path, total });
+        if (ctx.bridge.serviceHandlers(io, sid)) |bridge_handlers| {
+            log.log(.info, "code_exec", "serve_ready", "service={s} registered via bridge, handlers={d}", .{ sid, bridge_handlers.len });
+            var handlers: std.ArrayList(u8) = .empty;
+            defer handlers.deinit(allocator);
+            for (bridge_handlers) |h| {
+                try handlers.appendSlice(allocator, h);
+                try handlers.append(allocator, ',');
+            }
+            if (handlers.items.len > 0 and handlers.items[handlers.items.len - 1] == ',') {
+                _ = handlers.pop();
+            }
+            return try serveResult(allocator, sid, handlers);
+        }
+        const elapsed = ai.stream.nowMillis() - poll_start;
+        if (elapsed > poll_deadline_ms) {
+            log.log(.warn, "code_exec", "serve_no_ready", "service={s} not registered after {d}ms (bridge registry empty)", .{ sid, poll_deadline_ms });
             break;
         }
-        total += n;
-        const f = std.Io.Dir.cwd().createFile(args.io, args.log_path, .{ .truncate = false }) catch break;
-        defer f.close(args.io);
-        f.writeStreamingAll(args.io, chunk[0..n]) catch {};
+        const ts = std.c.timespec{ .sec = 0, .nsec = 100 * 1000 * 1000 };
+        _ = std.c.nanosleep(&ts, null);
     }
+
+    // Service did not register. Read the stderr log so the model can see the
+    // compile/runtime error that prevented serve() from running.
+    const stderr_log = readStderrLog(allocator, io, stderr_log_path);
+    defer allocator.free(stderr_log);
+    const msg = if (stderr_log.len > 0)
+        try std.fmt.allocPrint(allocator, "service did not register within {d}ms; check that the script calls rpc.serve().\n[stderr]\n{s}", .{ poll_deadline_ms, stderr_log })
+    else
+        try std.fmt.allocPrint(allocator, "service did not register within {d}ms; check that the script calls rpc.serve() (no stderr captured — the script may have crashed before writing anything)", .{poll_deadline_ms});
+    defer allocator.free(msg);
+    terminateProcessGroup(child, child_pid, io, true);
+    return common.toolError(allocator, "serve_no_ready", msg);
 }
 
-/// Extracted: build handlers JSON, close pipes, return tool result.
+/// Build the handlers JSON array and return {service_id, handlers}.
 fn serveResult(
     allocator: std.mem.Allocator,
     sid: []const u8,
     handlers: std.ArrayList(u8),
-    child: *std.process.Child,
-    io: std.Io,
-    sdk_dir: []const u8,
 ) !at.ToolResult {
     // Build the handlers JSON array from the comma-separated list.
     var handlers_json: std.ArrayList(u8) = .empty;
@@ -433,23 +382,6 @@ fn serveResult(
     }
     try handlers_json.append(allocator, ']');
 
-    // Redirect the child's stderr to a log file so we can diagnose
-    // crashes after the health check. Redirect BOTH stdout and stderr to
-    // log files so we can see Python-side diagnostics.
-    // stdout: <sdk_dir>/<service_id>.stdout.log
-    // stderr: <sdk_dir>/<service_id>.stderr.log
-    const stdout_log_path = try std.fmt.allocPrint(allocator, "{s}/{s}.stdout.log", .{ sdk_dir, sid });
-    if (child.stdout) |*s| {
-        const stdout_fd = s.*;
-        child.stdout = null;
-        const stdout_drain = StderrDrainArgs{ .fd = stdout_fd, .log_path = stdout_log_path, .io = io };
-        _ = try std.Thread.spawn(.{}, stderrDrainThread, .{stdout_drain});
-        log.log(.info, "code_exec", "serve_stdout_log", "stdout log at {s} (background drain active)", .{stdout_log_path});
-    }
-    // stdout drain is already started above (before health check).
-    // stderr drain is already started above (before health check).
-
-
     // Return {service_id, handlers} as the tool result.
     const text = try std.fmt.allocPrint(allocator, "{{\"service_id\":\"{s}\",\"handlers\":{s}}}", .{ sid, handlers_json.items });
     const arr = try allocator.alloc(ai.types.ContentBlock, 1);
@@ -459,7 +391,7 @@ fn serveResult(
 
 /// Terminate the complete sandbox process group, then reap the direct child.
 /// The child is created with pgid=0, making its PID the process-group ID.
-fn terminateProcessGroup(child: *std.process.Child, pid: std.posix.pid_t, io: std.Io) void {
+fn terminateProcessGroup(child: *std.process.Child, pid: std.posix.pid_t, io: std.Io, has_reaper: bool) void {
     if (child.id == null) return;
     const os_tag = @import("builtin").os.tag;
     if (os_tag == .linux or os_tag == .macos or os_tag == .freebsd or os_tag == .openbsd or os_tag == .netbsd) {
@@ -467,7 +399,15 @@ fn terminateProcessGroup(child: *std.process.Child, pid: std.posix.pid_t, io: st
         // this runs only on abnormal return (timeout, output cap, cancellation).
         _ = std.c.kill(-pid, .KILL);
     }
-    child.kill(io);
+    // In serve:true mode a dedicated reaper thread calls waitpid, so the PID
+    // may already be gone. Calling child.kill(io) then sends SIGTERM to a
+    // dead PID -> ESRCH -> franky panics. Skip child.kill when a reaper is
+    // active; the reaper thread will reap the zombie after SIGKILL.
+    if (!has_reaper) {
+        child.kill(io);
+    } else {
+        child.id = null;
+    }
 }
 
 /// Read piped stdout/stderr to EOF with byte caps, then wait for exit.
@@ -597,7 +537,7 @@ fn buildArgv(
     ctx: *CodeExecCtx,
     script_path: []const u8,
 ) ![]const []const u8 {
-    const py = [_][]const u8{ "python3", "-I", "-B", script_path };
+    const py = [_][]const u8{ "python3", "-s", "-B", script_path };
     switch (sandbox) {
         .bwrap => {
             var out: std.ArrayList([]const u8) = .empty;

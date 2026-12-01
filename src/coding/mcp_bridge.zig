@@ -116,6 +116,26 @@ pub const McpBridge = struct {
     io: ?std.Io = null,
     serve_thread: ?std.Thread = null,
 
+/// Best-effort cleanup of stale `/tmp/franky-mcp-*.sock` files left
+/// behind by previous sessions that crashed or were killed before their
+/// `shutdown` could delete the socket file. Called at `init` time.
+fn cleanStaleSockets(io: std.Io) void {
+    const tmp_dir = std.Io.Dir.cwd().openDir(io, "tmp", .{}) catch return;
+    defer tmp_dir.close(io);
+    var it = tmp_dir.iterate();
+    while (it.next(io) catch return) |entry| {
+        if (entry.kind == .unix_domain_socket) {
+            const name = entry.name;
+            if (std.mem.startsWith(u8, name, "franky-mcp-") and std.mem.endsWith(u8, name, ".sock")) {
+                const full_path = std.fmt.allocPrint(std.heap.page_allocator, "/tmp/{s}", .{name}) catch continue;
+                defer std.heap.page_allocator.free(full_path);
+                std.Io.Dir.deleteFileAbsolute(io, full_path) catch {};
+                log.log(.debug, "mcp-bridge", "stale_socket", "removed stale socket: {s}", .{full_path});
+            }
+        }
+    }
+}
+
     /// Build a bridge bound to a fresh `/tmp/franky-mcp-<rand>.sock`.
     /// Mints the session token but does NOT start listening yet —
     /// call `listen` once the dispatch table is populated.
@@ -132,6 +152,10 @@ pub const McpBridge = struct {
 
         const token_hex = try std.fmt.allocPrint(allocator, "{x}", .{raw});
         errdefer allocator.free(token_hex);
+
+        // Clean up stale socket files from previous sessions that crashed
+        // or were killed before shutdown could remove them. Best-effort.
+        cleanStaleSockets(io);
 
         // /tmp keeps the path well under macOS's 104-byte sun_path limit.
         var rand16: [8]u8 = undefined;
@@ -164,13 +188,17 @@ pub const McpBridge = struct {
         self.targets.deinit();
         self.stats.deinit();
         // v3.x — tear down sandbox RPC services + pending calls.
+        // Do NOT close service streams here — serveServiceConnection
+        // threads may still be blocked on readv. killServices (called
+        // before deinit) SIGKILLs the processes, which causes readv to
+        // return EOF and serveServiceConnection to exit and remove the
+        // service entry itself.
         var svc_it = self.services.iterator();
         while (svc_it.next()) |entry| {
             const svc = entry.value_ptr.*;
             for (svc.handlers.items) |h| self.io_allocator.free(h);
             svc.handlers.deinit(self.io_allocator);
             self.io_allocator.free(svc.id);
-            if (svc.stream) |*s| s.close(io);
             self.io_allocator.destroy(svc);
         }
         self.services.deinit();
@@ -192,6 +220,7 @@ pub const McpBridge = struct {
     /// `ResolvedConfig`) release the bridge cleanly.
     pub fn deinitSelf(self: *McpBridge) void {
         const io = self.io orelse return;
+        self.killServices(io);
         self.deinit(io);
     }
 
@@ -439,17 +468,28 @@ pub const McpBridge = struct {
             };
             if (n == 0) break;
             try buf.appendSlice(self.io_allocator, chunk[0..n]);
-            log.log(.debug, "mcp-bridge", "rpc_result", "serveServiceConnection: read {d} bytes, buf_len={d} has_newline={any}", .{ n, buf.items.len, std.mem.indexOfScalar(u8, buf.items, '\n') != null });
             // Process all complete lines in the buffer.
             while (std.mem.indexOfScalar(u8, buf.items, '\n')) |nl| {
+                // Extract the line BEFORE shifting the buffer. The shift
+                // overwrites buf.items[0..nl], so a slice into that range
+                // would see corrupted data after copyForwards.
                 const line = std.mem.trim(u8, buf.items[0..nl], " \r\n");
-                // Shift the remainder down.
+                if (line.len == 0) {
+                    // Skip empty lines, but still shift the buffer.
+                    const rest = buf.items[nl + 1 ..];
+                    std.mem.copyForwards(u8, buf.items[0..rest.len], rest);
+                    buf.shrinkRetainingCapacity(rest.len);
+                    continue;
+                }
+                // Copy the line to a temporary buffer so it survives the shift.
+                var line_copy: std.ArrayList(u8) = .empty;
+                defer line_copy.deinit(self.io_allocator);
+                try line_copy.appendSlice(self.io_allocator, line);
+                // Now shift the remainder down.
                 const rest = buf.items[nl + 1 ..];
                 std.mem.copyForwards(u8, buf.items[0..rest.len], rest);
                 buf.shrinkRetainingCapacity(rest.len);
-                if (line.len == 0) continue;
-                log.log(.debug, "mcp-bridge", "rpc_result", "calling deliverRpcResult: line_len={d}", .{line.len});
-                self.deliverRpcResult(io, line) catch {};
+                self.deliverRpcResult(io, line_copy.items) catch {};
             }
             if (buf.items.len > 1 << 20) return error.Io;
         }
@@ -605,6 +645,37 @@ pub const McpBridge = struct {
         if (self.services.get(service_id)) |svc| svc.pid = pid;
     }
 
+    /// v3.x — Kill and remove a single service by ID. SIGKILL the process
+    /// group, reap the zombie, close the stream, free the entry. Called by
+    /// `code_exec` before spawning a replacement service with the same ID.
+    pub fn killService(self: *McpBridge, io: std.Io, service_id: []const u8) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const svc = self.services.get(service_id) orelse return;
+        if (svc.pid != 0) {
+            const os_tag = @import("builtin").os.tag;
+            if (os_tag == .linux or os_tag == .macos or os_tag == .freebsd) {
+                log.log(.warn, "mcp-bridge", "service_kill", "killing stale service={s} pid={d}", .{ svc.id, svc.pid });
+                _ = std.c.kill(-svc.pid, .KILL);
+                _ = std.c.waitpid(svc.pid, null, 0);
+                log.log(.info, "mcp-bridge", "service_kill", "reaped stale service={s} pid={d}", .{ svc.id, svc.pid });
+            }
+        }
+        // Do NOT close svc.stream here. serveServiceConnection (on the
+        // bridge serve thread) is still blocked on readv of this fd.
+        // Closing the fd here would allow the OS to reuse it for a new
+        // connection, and the old serveServiceConnection would read
+        // garbage from the new connection (0xaa fill pattern).
+        // Instead, SIGKILL the process (done above) which closes the
+        // peer end. serveServiceConnection's readv returns EOF, it
+        // exits, and removes the service from the registry itself.
+        for (svc.handlers.items) |h| self.io_allocator.free(h);
+        svc.handlers.deinit(self.io_allocator);
+        self.io_allocator.free(svc.id);
+        self.io_allocator.destroy(svc);
+        _ = self.services.remove(service_id);
+    }
+
     /// v3.x — Kill all registered services (SIGKILL the process group).
     /// Called from `Session.deinit` / `/session/new`.
     pub fn killServices(self: *McpBridge, io: std.Io) void {
@@ -625,6 +696,9 @@ pub const McpBridge = struct {
             } else {
                 log.log(.warn, "mcp-bridge", "service_kill", "service={s} has no PID (already exited?)", .{svc.id});
             }
+            // Do NOT close svc.stream — serveServiceConnection may still
+            // be blocked on readv of this fd. SIGKILL above closes the
+            // peer end, causing readv to return EOF naturally.
         }
     }
 

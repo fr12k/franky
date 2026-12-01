@@ -74,7 +74,7 @@ def mock_bridge(sock_path, token, ready_event):
     conn.sendall(b'{"ok":true}\n')
     print("[bridge] sent ack")
 
-    # Wait for READY line on stdout (handled by the subprocess, not here).
+    # The service registers via UDS (service_ready frame), not stdout.
 
     # Send an rpc_call frame (tab-separated format).
     time.sleep(0.5)  # give the service time to start the loop
@@ -210,10 +210,6 @@ def serve():
     if not ack_data.get("ok"):
         raise RuntimeError("bridge rejected registration: %s" % ack)
 
-    # Health-check line for code_exec serve:true.
-    sys.stdout.write("READY %s %s\\n" % (service_id, ",".join(handler_names)))
-    sys.stdout.flush()
-
     # Main loop: read rpc_call, dispatch, write rpc_result.
     # Frame format: <call_id>\\t<json_body>\\n (tab-separated).
     while True:
@@ -289,9 +285,10 @@ def serve():
         stderr=subprocess.PIPE,
     )
 
-    # Wait for the READY line on stdout.
-    stdout_line = proc.stdout.readline()
-    print(f"[main] stdout: {stdout_line.decode().strip()}")
+    # No READY line on stdout — the service registers via UDS
+    # (service_ready frame). Give it a moment to connect.
+    time.sleep(0.5)
+    print("[main] service started, waiting for bridge calls...")
 
     # Wait for the bridge to finish (it sends 2 calls).
     bridge_thread.join(timeout=10)

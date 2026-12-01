@@ -202,7 +202,6 @@ pub const runtime_py: []const u8 =
 /// to the UDS bridge, sends `service_ready` with handler names, then loops
 /// reading `rpc_call` JSON lines, dispatching to registered Python
 /// functions, and writing `rpc_result` JSON lines. Also prints
-/// `READY <service_id> <handlers>` to stdout for the health check.
 ///
 /// MVP: blocking single-loop, no async, no threading, no error recovery
 /// beyond crashing.
@@ -234,6 +233,15 @@ pub const ui_runtime_py: []const u8 =
     \\_sock = None
     \\
     \\
+    \\def _log(msg):
+    \\    """Best-effort log to stderr (captured by the harness drain thread)."""
+    \\    try:
+    \\        sys.stderr.write("[franky_ui_rpc] %s\n" % msg)
+    \\        sys.stderr.flush()
+    \\    except (BrokenPipeError, OSError):
+    \\        pass
+    \\
+    \\
     \\def handler(fn):
     \\    """Register a Python function as an RPC handler."""
     \\    _handlers[fn.__name__] = fn
@@ -260,7 +268,7 @@ pub const ui_runtime_py: []const u8 =
     \\    """Connect to the UDS bridge, register handlers, and loop on rpc_call.
     \\
     \\    Blocks until the bridge disconnects or the process is killed.
-    \\    Prints 'READY <service_id> <handlers>' to stdout first."""
+    \\    """
     \\    global _sock
     \\    path = os.environ["FRANKY_MCP_SOCKET"]
     \\    token = os.environ["FRANKY_MCP_TOKEN"]
@@ -288,16 +296,7 @@ pub const ui_runtime_py: []const u8 =
     \\    if not ack_data.get("ok"):
     \\        raise RuntimeError("bridge rejected registration: %s" % ack)
     \\
-    \\    # Health-check line for code_exec serve:true.
-    \\    # The harness may have already captured a READY line from the user's
-    \\    # script and closed stdout. Catch BrokenPipeError so this
-    \\    # doesn't crash if stdout is closed.
-    \\    try:
-    \\        sys.stdout.write("READY %s %s\n" % (service_id, ",".join(handler_names)))
-    \\        sys.stdout.flush()
-    \\    except (BrokenPipeError, OSError):
-    \\        pass  # stdout closed by harness — that's OK
-    \\    _log("printed READY line (or stdout was already closed), entering main loop")
+    \\    _log("registered with bridge, entering main loop")
     \\
     \\    # Main loop: read rpc_call, dispatch, write rpc_result.
     \\    # Frame format: <call_id>\t<json_body>\n (tab-separated).
