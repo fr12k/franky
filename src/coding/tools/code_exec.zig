@@ -141,8 +141,7 @@ fn execute(
 
     // Write the script to a temp file inside the SDK dir (so the sandbox's
     // workspace bind-mount covers it). Atomic via temp+rename.
-    const script_path = try writeScript(allocator, io, ctx.sdk_dir, code);
-    defer allocator.free(script_path);
+    const script_path = try writeScript(aa, io, ctx.sdk_dir, code);
 
     // v3.x -- ensure the UI RPC runtime exists in the SDK dir when serve:true.
     // The SDK is generated at session startup, but if the session started
@@ -189,7 +188,7 @@ fn execute(
     var stderr_log_path_owned: ?[]const u8 = null;
     if (serve) {
         const sid_for_log = serve_sid.?;
-        stderr_log_path_owned = try std.fmt.allocPrint(allocator, "{s}/{s}.stderr.log", .{ ctx.sdk_dir, sid_for_log });
+        stderr_log_path_owned = try std.fmt.allocPrint(aa, "{s}/scratchpad/{s}.stderr.log", .{ ctx.sdk_dir, sid_for_log });
         stderr_log_file = std.Io.Dir.cwd().createFile(io, stderr_log_path_owned.?, .{ .truncate = true, .read = true }) catch |err| {
             log.log(.warn, "code_exec", "serve_spawn", "failed to create stderr log {s}: {s}", .{ stderr_log_path_owned.?, @errorName(err) });
             return common.toolError(allocator, "serve_spawn_failed", "could not create stderr log file");
@@ -446,11 +445,14 @@ fn collectOutput(
 
 /// Write `code` to `<sdk_dir>/.scratch-<rand>.py` atomically and return
 /// the allocated absolute path (caller frees).
-fn writeScript(allocator: std.mem.Allocator, io: std.Io, sdk_dir: []const u8, code: []const u8) ![]u8 {
+fn writeScript(aa: std.mem.Allocator, io: std.Io, sdk_dir: []const u8, code: []const u8) ![]u8 {
     var rand: [8]u8 = undefined;
     try io.randomSecure(&rand);
-    const path = try std.fmt.allocPrint(allocator, "{s}/.scratch-{x}.py", .{ sdk_dir, rand });
-    errdefer allocator.free(path);
+    // Scratch scripts go in <sdk_dir>/scratchpad/ so they don't pollute
+    // the generated SDK package directory.
+    const scratch_dir = try std.fmt.allocPrint(aa, "{s}/scratchpad", .{sdk_dir});
+    std.Io.Dir.cwd().createDirPath(io, scratch_dir) catch {};
+    const path = try std.fmt.allocPrint(aa, "{s}/.scratch-{x}.py", .{ scratch_dir, rand });
 
     const cwd = std.Io.Dir.cwd();
     var f = try cwd.createFile(io, path, .{ .truncate = true });
@@ -463,6 +465,12 @@ fn writeScript(allocator: std.mem.Allocator, io: std.Io, sdk_dir: []const u8, co
 /// If missing (stale SDK or session started before the fix), write them
 /// on-demand so code_exec serve:true is self-sufficient.
 fn ensureUiRuntime(allocator: std.mem.Allocator, io: std.Io, sdk_dir: []const u8) !void {
+    // Create the scratchpad subdir for temporary scripts + log files.
+    const scratch_dir = try std.fmt.allocPrint(allocator, "{s}/scratchpad", .{sdk_dir});
+    std.Io.Dir.cwd().createDirPath(io, scratch_dir) catch |err| {
+        log.log(.warn, "code_exec", "ensure_ui_runtime", "failed to create scratchpad dir {s}: {s}", .{ scratch_dir, @errorName(err) });
+    };
+
     // Verify the SDK directory exists.
     if (!socketExists(io, sdk_dir)) {
         log.log(.warn, "code_exec", "ensure_ui_runtime", "SDK dir does not exist: {s} — creating it", .{sdk_dir});
