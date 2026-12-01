@@ -450,7 +450,14 @@ fn cleanStaleSockets(io: std.Io) void {
         log.log(.info, "mcp-bridge", "service_ready", "service={s} handlers={d}", .{ service_id, svc.handlers.items.len });
 
         // Acknowledge registration so the Python runtime can proceed.
-        try self.writeJsonLine(io, stream, "{\"ok\":true}");
+        // If the Python process already exited (e.g. script error after
+        // sending service_ready), the socket fd is closed and this write
+        // hits EBADF. Do not panic - log and return so the service entry
+        // stays in the registry (will be cleaned up by killService/deinit).
+        self.writeJsonLine(io, stream, "{\"ok\":true}") catch |err| {
+            log.log(.warn, "mcp-bridge", "service_ready", "failed to send ack to service={s}: {s} (process exited?)", .{ service_id, @errorName(err) });
+            return;
+        };
 
         // Persistent read loop: read `rpc_result` frames, correlate by
         // `call_id`, signal waiters. Runs until EOF or shutdown.
