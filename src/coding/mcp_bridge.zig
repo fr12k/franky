@@ -368,7 +368,6 @@ fn cleanStaleSockets(io: std.Io) void {
             // which panics inside std's closeFd (EBADF -> recoverableOsBug).
             const bridge = self;
             const line_copy = try self.io_allocator.dupe(u8, line);
-            errdefer self.io_allocator.free(line_copy);
             const owned_stream = try self.io_allocator.create(std.Io.net.Stream);
             owned_stream.* = stream.*;
             _ = std.Thread.spawn(.{}, struct {
