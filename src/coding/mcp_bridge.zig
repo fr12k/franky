@@ -40,6 +40,10 @@ pub const BridgeError = error{
     Io,
     /// v3.x — sandbox RPC arguments were not valid JSON objects.
     InvalidArguments,
+    /// sandbox RPC: peer PID mismatch between child and registered service.
+    PeerPidMismatch,
+    /// sandbox RPC: sandbox permission denied for <ns>.
+    SandboxPermissionDenied,
 };
 
 /// Per-tool aggregate stats, keyed by `mcp__<server>__<tool>`.
@@ -70,7 +74,8 @@ const Target = struct {
 /// UI RPC handlers. The bridge forwards `rpc_call` frames to the service's
 /// persistent UDS connection and correlates `rpc_result` by `call_id`.
 /// MVP (M1): no permission gate, no per-call timeout — the HTTP route's
-/// timeout is the backstop.
+/// timeout is the backstop. Post-MVP (P1): sandbox RPC calls are gated by
+/// `permissions.Store.checkDetailed` (`sandbox__<svc>__<handler>`).
 pub const Service = struct {
     id: []const u8,
     pid: posix.pid_t,
@@ -626,6 +631,29 @@ fn cleanStaleSockets(io: std.Io) void {
     ) ![]u8 {
         // Guard: if the bridge is shutting down, don't touch io_allocator.
         if (!self.running.load(.acquire)) return error.BridgeShutdown;
+
+        // P1 — permission gate for sandbox RPC handlers. The handler is
+        // namespaced `sandbox__<service>__<handler>` so the same
+        // --allow/--deny/--ask rules that gate `mcp__*` tools apply here.
+        // `ask` cannot prompt (the caller is a browser POST, not the agent
+        // loop), so we fail closed and tell the user to pre-allow it.
+        if (self.permission_store) |store| {
+            const ns = try std.fmt.allocPrint(self.io_allocator, "sandbox__{s}__{s}", .{ service_id, handler });
+            defer self.io_allocator.free(ns);
+            const dd = store.checkDetailed(ns, arguments_json);
+            switch (dd.decision) {
+                .auto_deny => {
+                    log.log(.warn, "mcp-bridge", "rpc_permission", "denied: {s} reason={s}", .{ ns, dd.reason orelse dd.rule_name orelse "denied" });
+                    return error.SandboxPermissionDenied;
+                },
+                .ask => {
+                    log.log(.warn, "mcp-bridge", "rpc_permission", "requires approval: {s}", .{ns});
+                    return error.SandboxPermissionDenied;
+                },
+                .auto_allow => {},
+            }
+        }
+
         // Look up the service.
         self.mutex.lockUncancelable(io);
         const svc = self.services.get(service_id) orelse {
