@@ -497,21 +497,24 @@ fn cleanStaleSockets(io: std.Io) void {
         to_remove.deinit(self.io_allocator);
         self.mutex.unlock(io);
 
-        // Remove the service entry ONLY if the current entry is still ours.
-        // A newer serve:true call with the same ID may have replaced us; in
-        // that case removing by key would delete the new entry.
+        // Remove the service entry and clean up resources ONLY if the current
+        // entry is still ours. A newer serve:true call with the same ID may have
+        // replaced us; in that case the new Service owns handlers/id/struct and
+        // killService/deinit will free them. We must hold the mutex across both
+        // the removal AND the free to prevent use-after-free races with
+        // killService/killServices running on another thread.
         log.log(.warn, "mcp-bridge", "service_disconnect", "service={s} disconnected (stream EOF)", .{service_id});
         self.mutex.lockUncancelable(io);
         const current = self.services.get(service_id);
         if (current == svc) {
             _ = self.services.remove(service_id);
+            for (svc.handlers.items) |h| self.io_allocator.free(h);
+            svc.handlers.deinit(self.io_allocator);
+            svc.stream = null;
+            self.io_allocator.free(svc.id);
+            self.io_allocator.destroy(svc);
         }
         self.mutex.unlock(io);
-        for (svc.handlers.items) |h| self.io_allocator.free(h);
-        svc.handlers.deinit(self.io_allocator);
-        svc.stream = null;
-        self.io_allocator.free(svc.id);
-        self.io_allocator.destroy(svc);
     }
 
     /// Read newline-delimited `rpc_result` frames from a service
