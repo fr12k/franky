@@ -442,13 +442,17 @@ fn cleanStaleSockets(io: std.Io) void {
         // `call_id`, signal waiters. Runs until EOF or shutdown.
         self.serveServiceConnection(io, stream) catch {};
 
-        // Service disconnected — remove from registry.
-        // NOTE: do NOT close `svc.stream` here — the `serve` loop's
-        // `stream.close(io)` after `handleConnection` returns owns the
-        // fd. Clear the reference so the deinit path doesn't double-close.
+        // Service disconnected — remove from registry ONLY if the
+        // current entry is still ours. A newer serve:true call with the
+        // same ID may have already replaced us with a new Service; in that
+        // case removing by key would delete the new entry, breaking the
+        // new service's connection.
         log.log(.warn, "mcp-bridge", "service_disconnect", "service={s} disconnected (stream EOF)", .{service_id});
         self.mutex.lockUncancelable(io);
-        _ = self.services.remove(service_id);
+        const current = self.services.get(service_id);
+        if (current == svc) {
+            _ = self.services.remove(service_id);
+        }
         self.mutex.unlock(io);
         for (svc.handlers.items) |h| self.io_allocator.free(h);
         svc.handlers.deinit(self.io_allocator);
