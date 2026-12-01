@@ -188,11 +188,14 @@ fn cleanStaleSockets(io: std.Io) void {
         self.targets.deinit();
         self.stats.deinit();
         // v3.x — tear down sandbox RPC services + pending calls.
+        // Hold the mutex to prevent use-after-free race with
+        // killService which may access the same Service struct on another thread.
         // Do NOT close service streams here — serveServiceConnection
         // threads may still be blocked on readv. killServices (called
         // before deinit) SIGKILLs the processes, which causes readv to
         // return EOF and serveServiceConnection to exit and remove the
         // service entry itself.
+        self.mutex.lockUncancelable(io);
         var svc_it = self.services.iterator();
         while (svc_it.next()) |entry| {
             const svc = entry.value_ptr.*;
@@ -202,6 +205,7 @@ fn cleanStaleSockets(io: std.Io) void {
             self.io_allocator.destroy(svc);
         }
         self.services.deinit();
+        self.mutex.unlock(io);
         var pc_it = self.pending_calls.iterator();
         while (pc_it.next()) |entry| {
             const pc = entry.value_ptr.*;
