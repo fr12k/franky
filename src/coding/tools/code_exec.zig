@@ -196,6 +196,13 @@ fn execute(
         log.log(.info, "code_exec", "serve_stderr_log", "stderr log at {s} (file redirect)", .{stderr_log_path_owned.?});
     }
 
+    // Ensure stderr_log_file is always closed, even on error paths,
+    // to avoid leaking a file descriptor.
+    defer if (stderr_log_file) |f| {
+        f.close(io);
+        stderr_log_file = null;
+    };
+
     var child = std.process.spawn(io, .{
         .argv = argv,
         .cwd = .{ .path = ctx.workspace_root },
@@ -207,7 +214,6 @@ fn execute(
     }) catch |err| switch (err) {
         error.FileNotFound => {
             logMissingPython();
-            if (stderr_log_file) |f| f.close(io);
             return common.toolError(
                 allocator,
                 "code_exec_python_missing",
@@ -215,19 +221,12 @@ fn execute(
             );
         },
         error.AccessDenied, error.PermissionDenied => {
-            if (stderr_log_file) |f| f.close(io);
             return common.toolError(allocator, "access_denied", "cannot execute python3");
         },
         else => |e| {
-            if (stderr_log_file) |f| f.close(io);
             return common.toolError(allocator, "code_exec_spawn_failed", @errorName(e));
         },
     };
-    // The child has its own dup2'd copy of the stderr log fd; close ours.
-    if (stderr_log_file) |f| {
-        f.close(io);
-        stderr_log_file = null;
-    }
     const child_pid = child.id orelse return common.toolError(allocator, "code_exec_spawn_failed", "spawned process has no PID");
 
     // v3.x — serve:true: poll the bridge registry until the service

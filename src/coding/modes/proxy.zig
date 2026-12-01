@@ -2776,8 +2776,10 @@ fn respondA2uiRpc(
         return;
     };
 
-    // Mint a call_id.
-    var rand: [8]u8 = undefined;
+    // Mint a call_id. Use 16 bytes of CSPRNG entropy (128 bits) to avoid
+    // birthday-paradox collisions in long-running sessions. The hex encoding
+    // is lowercase, unambiguous, and short enough for log lines / frame keys.
+    var rand: [16]u8 = undefined;
     io.randomSecure(&rand) catch {
         sse_mod.respondJson(stream, io, 500, "{\"ok\":false,\"error\":\"failed to generate call_id\"}");
         return;
@@ -2796,7 +2798,7 @@ fn respondA2uiRpc(
         writeRpcResultToDataModel(session, allocator, target_path, null, err_msg);
         const err_resp = std.fmt.allocPrint(allocator, "{{\"ok\":false,\"error\":\"rpc failed: {s}\"}}", .{err_msg}) catch "{{\"ok\":false,\"error\":\"rpc failed\"}}";
         defer allocator.free(err_resp);
-        sse_mod.respondJson(stream, io, 200, err_resp);
+        sse_mod.respondJson(stream, io, 500, err_resp);
         return;
     };
     defer allocator.free(rpc_result);

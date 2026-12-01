@@ -38,6 +38,8 @@ pub const BridgeError = error{
     PermissionDenied,
     OutOfMemory,
     Io,
+    /// v3.x — sandbox RPC arguments were not valid JSON objects.
+    InvalidArguments,
 };
 
 /// Per-tool aggregate stats, keyed by `mcp__<server>__<tool>`.
@@ -398,8 +400,13 @@ fn cleanStaleSockets(io: std.Io) void {
         const obj = parsed.value.object;
 
         // Token check — same auth as MCP calls.
+        // The token field must be present and match the session token.
         const tok = if (obj.get("token")) |t| (if (t == .string) t.string else "") else "";
-        if (!self.checkToken(tok)) return;
+        if (!self.checkToken(tok)) {
+            // Invalid or missing token: send error response and reject.
+            self.writeJsonLine(io, stream, "{\"ok\":false,\"error\":\"invalid token\"}") catch {};
+            return;
+        }
 
         const service_id = if (obj.get("service")) |s| (if (s == .string) s.string else "") else "";
         if (service_id.len == 0) return;
@@ -464,11 +471,35 @@ fn cleanStaleSockets(io: std.Io) void {
         // `call_id`, signal waiters. Runs until EOF or shutdown.
         self.serveServiceConnection(io, stream) catch {};
 
-        // Service disconnected — remove from registry ONLY if the
-        // current entry is still ours. A newer serve:true call with the
-        // same ID may have already replaced us with a new Service; in that
-        // case removing by key would delete the new entry, breaking the
-        // new service's connection.
+        // Service disconnected — clean up any pending calls waiting for it
+        // so callers do not spin until timeout on a dead service.
+        self.mutex.lockUncancelable(io);
+        var pending_it = self.pending_calls.iterator();
+        var to_remove: std.ArrayList([]const u8) = .empty;
+        while (pending_it.next()) |entry| {
+            const pc = entry.value_ptr.*;
+            // Only fail pending calls that are still pending; completed
+            // ones will be cleaned up by their owning rpcCall defer.
+            if (!pc.done.load(.acquire)) {
+                if (pc.result) |r| {
+                    self.io_allocator.free(r);
+                    pc.result = null;
+                }
+                pc.done.store(true, .release);
+                // Note: we do NOT free pc here; the owning rpcCall's defer
+                // will remove it from the map and free it once it returns.
+                to_remove.append(self.io_allocator, pc.call_id) catch continue;
+            }
+        }
+        for (to_remove.items) |key| {
+            _ = self.pending_calls.remove(key);
+        }
+        to_remove.deinit(self.io_allocator);
+        self.mutex.unlock(io);
+
+        // Remove the service entry ONLY if the current entry is still ours.
+        // A newer serve:true call with the same ID may have replaced us; in
+        // that case removing by key would delete the new entry.
         log.log(.warn, "mcp-bridge", "service_disconnect", "service={s} disconnected (stream EOF)", .{service_id});
         self.mutex.lockUncancelable(io);
         const current = self.services.get(service_id);
@@ -606,17 +637,22 @@ fn cleanStaleSockets(io: std.Io) void {
         };
 
         // Register a pending call so `deliverRpcResult` can find it.
+        // The pending call is cleaned up atomically when the result is delivered
+        // or when the call times out, so there is no window where the pending
+        // call entry exists without active ownership.
         const pc = try self.io_allocator.create(PendingCall);
         pc.* = .{ .call_id = try self.io_allocator.dupe(u8, call_id) };
         self.mutex.lockUncancelable(io);
         try self.pending_calls.put(pc.call_id, pc);
         self.mutex.unlock(io);
         defer {
+            // Atomic cleanup: remove from pending_calls and free resources.
+            // This runs after the result is transferred to the caller (if any),
+            // so there is no window where the pending call entry exists
+            // without active ownership.
             self.mutex.lockUncancelable(io);
-            _ = self.pending_calls.remove(call_id);
+            _ = self.pending_calls.remove(pc.call_id);
             self.mutex.unlock(io);
-        }
-        defer {
             if (pc.result) |r| self.io_allocator.free(r);
             self.io_allocator.free(pc.call_id);
             self.io_allocator.destroy(pc);
@@ -626,6 +662,15 @@ fn cleanStaleSockets(io: std.Io) void {
         // Format: <call_id>\t<rpc_call_json>\n (tab-separated).
         // The Python runtime splits on the first tab to get call_id
         // and the JSON body (service, handler, arguments).
+        // Validate that arguments is a JSON object (dict). A string like
+        // '[object Object]' from unresolved @path bindings would otherwise
+        // be forwarded verbatim to the Python service.
+        {
+            var args_parsed = std.json.parseFromSlice(std.json.Value, self.io_allocator, arguments_json, .{}) catch return error.InvalidArguments;
+            defer args_parsed.deinit();
+            if (args_parsed.value != .object) return error.InvalidArguments;
+        }
+
         var frame: std.ArrayList(u8) = .empty;
         defer frame.deinit(self.io_allocator);
         try frame.appendSlice(self.io_allocator, call_id);
