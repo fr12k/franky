@@ -418,14 +418,16 @@ fn serveMode(
     // Pre-flight selftest: validate the full RPC chain (import, connect,
     // service_ready, ack, rpc_call, rpc_result) before starting the actual
     // service. Non-fatal: if it fails, logs the error but continues.
+    // Kill any stale service with the same ID from a previous serve:true call.
+    // This prevents the bridge from routing rpc_call frames to an old, dead
+    // connection while the new process is still starting up.
+    // Do this BEFORE the selftest so the old service is cleaned up first.
+    ctx.bridge.killService(io, sid);
+
     runSelftest(allocator, io, ctx) catch |err| {
         const selftest_fmt = "selftest failed: {s}";
         log.log(.warn, "code_exec", "selftest", selftest_fmt, .{@errorName(err)});
     };
-    // Kill any stale service with the same ID from a previous serve:true call.
-    // This prevents the bridge from routing rpc_call frames to an old, dead
-    // connection while the new process is still starting up.
-    ctx.bridge.killService(io, sid);
 
     // Register the PID so the bridge can kill the process group on teardown.
     ctx.bridge.registerServicePid(io, sid, child_pid);

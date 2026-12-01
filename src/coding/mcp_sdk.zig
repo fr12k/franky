@@ -358,7 +358,7 @@ pub const selftest_py: []const u8 =
     \\serve(). The harness sends an rpc_call with handler=ping and checks
     \\the result. If anything fails (import error, bridge down, framing,
     \\bug), the error is surfaced immediately.
-    \\
+    \\"""
     \\import franky_ui_rpc as rpc
     \\
     \\
@@ -368,7 +368,6 @@ pub const selftest_py: []const u8 =
     \\
     \\
     \\rpc.serve()
-    \\"""
 ;
 
 
