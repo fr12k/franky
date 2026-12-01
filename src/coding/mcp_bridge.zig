@@ -360,15 +360,30 @@ fn cleanStaleSockets(io: std.Io) void {
         // service owns it for the life of the session.
         if (self.isServiceReadyFrame(line)) {
             // Move ownership to a background thread so serve() can accept more.
+            // CRITICAL: the caller's `stream` is `&stream` from serve()'s STACK
+            // frame. serve() reuses that stack slot for the next accept(), so
+            // the thread must own a HEAP copy of the Stream value, not a pointer
+            // into serve()'s frame. Reusing the pointer causes the service
+            // thread to close an fd that serve() has since reassigned/reused,
+            // which panics inside std's closeFd (EBADF -> recoverableOsBug).
             const bridge = self;
             const line_copy = try self.io_allocator.dupe(u8, line);
+            errdefer self.io_allocator.free(line_copy);
+            const owned_stream = try self.io_allocator.create(std.Io.net.Stream);
+            owned_stream.* = stream.*;
             _ = std.Thread.spawn(.{}, struct {
                 fn run(b: *McpBridge, i: std.Io, s: *std.Io.net.Stream, l: []u8) void {
+                    defer b.io_allocator.destroy(s);
+                    defer b.io_allocator.free(l);
                     b.handleServiceReady(i, s, l) catch {};
                     s.close(i);
                 }
-            }.run, .{ bridge, io, stream, line_copy }) catch {
+            }.run, .{ bridge, io, owned_stream, line_copy }) catch {
                 // If thread spawn fails, fall back to blocking (single-service).
+                // Clean up the heap copies we just made; serve() still owns the
+                // original fd and will close it (we return false below).
+                self.io_allocator.destroy(owned_stream);
+                self.io_allocator.free(line_copy);
                 try self.handleServiceReady(io, stream, line);
             };
             return false; // service thread owns the stream, do NOT close
