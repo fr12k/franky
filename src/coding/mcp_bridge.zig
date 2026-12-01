@@ -661,6 +661,19 @@ fn cleanStaleSockets(io: std.Io) void {
             return error.UnknownService;
         };
         self.mutex.unlock(io);
+
+        // P2 — peer-PID verification. The service must be running as the same child process that registered it.
+        if (svc.pid != 0) {
+            const os_tag = @import("builtin").os.tag;
+            if (os_tag == .linux or os_tag == .macos or os_tag == .freebsd) {
+                const pid_c = std.c.getpid();
+                if (pid_c != svc.pid) {
+                    log.log(.warn, "mcp-bridge", "peer_pid_mismatch", "service={s} registered pid={d} live pid={d}", .{ service_id, svc.pid, pid_c });
+                    return error.PeerPidMismatch;
+                }
+            }
+        }
+
         const stream = svc.stream orelse {
             // Service registered but stream is null — it disconnected.
             log.log(.warn, "mcp-bridge", "rpc_call", "service={s} registered but stream is null (disconnected?)", .{service_id});
