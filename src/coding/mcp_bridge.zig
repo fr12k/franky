@@ -311,8 +311,8 @@ fn cleanStaleSockets(io: std.Io) void {
                 stream.close(io);
                 return;
             }
-            self.handleConnection(io, &stream) catch {};
-            stream.close(io);
+            const caller_closes = self.handleConnection(io, &stream) catch true;
+            if (caller_closes) stream.close(io);
         }
     }
 
@@ -324,7 +324,7 @@ fn cleanStaleSockets(io: std.Io) void {
     ///    "service_ready", ...}`. The connection stays open; the bridge
     ///    forwards `rpc_call` frames to it and reads `rpc_result` frames
     ///    back, correlated by `call_id`.
-    fn handleConnection(self: *McpBridge, io: std.Io, stream: *std.Io.net.Stream) !void {
+    fn handleConnection(self: *McpBridge, io: std.Io, stream: *std.Io.net.Stream) !bool {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.io_allocator);
         var chunk: [16384]u8 = undefined;
@@ -341,7 +341,7 @@ fn cleanStaleSockets(io: std.Io) void {
             if (buf.items.len > 1 << 20) return error.Io; // 1 MiB request cap
         }
         const line = std.mem.trim(u8, buf.items, " \t\r\n");
-        if (line.len == 0) return;
+        if (line.len == 0) return true;
 
         // v3.x — detect a service registration frame. If this is a
         // `service_ready`, the connection becomes persistent: we hand off
@@ -364,7 +364,7 @@ fn cleanStaleSockets(io: std.Io) void {
                 // If thread spawn fails, fall back to blocking (single-service).
                 try self.handleServiceReady(io, stream, line);
             };
-            return; // stream is now owned by the service entry (or its thread)
+            return false; // service thread owns the stream, do NOT close
         }
 
         // dispatch converts auth/permission/unknown-tool failures into a
@@ -375,6 +375,7 @@ fn cleanStaleSockets(io: std.Io) void {
         };
         defer self.io_allocator.free(resp);
         try self.writeJsonLine(io, stream, resp);
+        return true; // one-shot: caller closes the stream
     }
 
     /// Quick check: does this JSON line carry `"op":"service_ready"`?
