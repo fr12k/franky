@@ -346,11 +346,25 @@ fn cleanStaleSockets(io: std.Io) void {
         // v3.x — detect a service registration frame. If this is a
         // `service_ready`, the connection becomes persistent: we hand off
         // to `serveServiceConnection` which reads `rpc_result` frames
-        // until EOF. `handleConnection` must NOT close the stream in that
-        // case — the service owns it for the life of the session.
+        // until EOF. This must run on a separate thread so the serve loop
+        // can continue accepting new connections (e.g. a second serve:true
+        // call with a different serviceId while the first service is alive).
+        // `handleConnection` must NOT close the stream in this case — the
+        // service owns it for the life of the session.
         if (self.isServiceReadyFrame(line)) {
-            try self.handleServiceReady(io, stream, line);
-            return; // stream is now owned by the service entry
+            // Move ownership to a background thread so serve() can accept more.
+            const bridge = self;
+            const line_copy = try self.io_allocator.dupe(u8, line);
+            _ = std.Thread.spawn(.{}, struct {
+                fn run(b: *McpBridge, i: std.Io, s: *std.Io.net.Stream, l: []u8) void {
+                    b.handleServiceReady(i, s, l) catch {};
+                    s.close(i);
+                }
+            }.run, .{ bridge, io, stream, line_copy }) catch {
+                // If thread spawn fails, fall back to blocking (single-service).
+                try self.handleServiceReady(io, stream, line);
+            };
+            return; // stream is now owned by the service entry (or its thread)
         }
 
         // dispatch converts auth/permission/unknown-tool failures into a
