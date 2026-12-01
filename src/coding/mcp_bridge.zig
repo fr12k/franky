@@ -802,11 +802,13 @@ fn cleanStaleSockets(io: std.Io) void {
         // Instead, SIGKILL the process (done above) which closes the
         // peer end. serveServiceConnection's readv returns EOF, it
         // exits, and removes the service from the registry itself.
+        _ = self.services.remove(service_id);
+        // Remove from map BEFORE freeing entry so no concurrent get/put
+        // observes a dangling key.
         for (svc.handlers.items) |h| self.io_allocator.free(h);
         svc.handlers.deinit(self.io_allocator);
         self.io_allocator.free(svc.id);
         self.io_allocator.destroy(svc);
-        _ = self.services.remove(service_id);
     }
 
     /// v3.x — Kill all registered services (SIGKILL the process group).
