@@ -771,6 +771,7 @@ fn cleanStaleSockets(io: std.Io) void {
     /// v3.x — Register a service PID so the bridge can kill it on
     /// teardown. Called by `code_exec` after spawning a `serve:true` child.
     pub fn registerServicePid(self: *McpBridge, io: std.Io, service_id: []const u8, pid: posix.pid_t) void {
+        if (service_id.len == 0) return;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.services.get(service_id)) |svc| svc.pid = pid;
@@ -780,6 +781,7 @@ fn cleanStaleSockets(io: std.Io) void {
     /// group, reap the zombie, close the stream, free the entry. Called by
     /// `code_exec` before spawning a replacement service with the same ID.
     pub fn killService(self: *McpBridge, io: std.Io, service_id: []const u8) void {
+        if (service_id.len == 0) return;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         const svc = self.services.get(service_id) orelse return;
