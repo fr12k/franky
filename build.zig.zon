@@ -10,20 +10,22 @@
         "test",
     },
     .dependencies = .{
-        .a2ui = .{
+                .a2ui = .{
+            // v0.3.4 — deepResolve @path bindings in sandboxRpc args (PR #13).
+            // Recursively resolves @path references in nested objects before
+            // POSTing to /a2ui/rpc, so the Python service receives real
+            // values instead of [object Object] strings.
+            //
             // v0.3.3 — sandboxRpc function for LLM-free backend calls
             // (franky sandbox-A2UI bridge). Adds sandboxRpc to the
             // basicFunctions catalog in evaluateFunctionCall.
             // Buttons with @call sandboxRpc POST to /a2ui/rpc.
-            // v0.3.2 — Phase 5: @checks, @call functions, @metadata, @accessibility,
+            // v0.3.2 — Phase5: @checks, @call functions, @metadata, @accessibility,
             // @catalogId, template ChildLists, action.functionCall.
-            // 14 Basic Catalog functions (required, regex, length, numeric, email,
-            // formatString/Number/Currency/Date, pluralize, openUrl, and/or/not, @index).
-            // Renderer fixes: @checks evaluation, @accessibility ARIA, openUrl,
-            // ChoicePicker filter, @path /local/ fallback, Button check error feedback.
-            // Backward compatible — renderer accepts old and new property names.
-            .url = "https://github.com/fr12k/franky-a2ui/archive/refs/tags/v0.3.3.tar.gz",
-            .hash = "a2ui-0.3.3-8YSbsgD6AwCHLcVgSJA9GJIMJqvqsMtu0Dd8Gflq4zl7",
+            // 14 Basic Catalog functions, @checks, @accessibility ARIA, openUrl,
+            // @path /local/ fallback, Button check error feedback.
+            .url = "https://github.com/fr12k/franky-a2ui/archive/refs/tags/v0.3.4.tar.gz",
+            .hash = "a2ui-0.3.4-8YSbsj39AwAXrhv7l4fWqs_BugFb77e-hzdYTY8MpSEI",
         },
         .zompress = .{
             .url = "https://github.com/fr12k/zompress/archive/refs/tags/v0.1.2.tar.gz",
