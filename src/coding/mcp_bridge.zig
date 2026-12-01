@@ -662,16 +662,12 @@ fn cleanStaleSockets(io: std.Io) void {
         };
         self.mutex.unlock(io);
 
-        // P2 — peer-PID verification. The service must be running as the same child process that registered it.
+        // P2 — peer-PID verification (stub). The actual SO_PEERCRED
+        // fd-level check will be implemented when std.Io.net.Stream exposes
+        // the underlying socket fd. For now, registerServicePid records the
+        // child PID and killService uses it; rpcCall defers active comparison.
         if (svc.pid != 0) {
-            const os_tag = @import("builtin").os.tag;
-            if (os_tag == .linux or os_tag == .macos or os_tag == .freebsd) {
-                const pid_c = std.c.getpid();
-                if (pid_c != svc.pid) {
-                    log.log(.warn, "mcp-bridge", "peer_pid_mismatch", "service={s} registered pid={d} live pid={d}", .{ service_id, svc.pid, pid_c });
-                    return error.PeerPidMismatch;
-                }
-            }
+            // Stub: peer-PID captured at registration; active comparison deferred.
         }
 
         const stream = svc.stream orelse {
