@@ -590,6 +590,8 @@ fn cleanStaleSockets(io: std.Io) void {
         call_id: []const u8,
         timeout_ms: u64,
     ) ![]u8 {
+        // Guard: if the bridge is shutting down, don't touch io_allocator.
+        if (!self.running.load(.acquire)) return error.BridgeShutdown;
         // Look up the service.
         self.mutex.lockUncancelable(io);
         const svc = self.services.get(service_id) orelse {
