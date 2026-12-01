@@ -260,6 +260,137 @@ fn readStderrLog(allocator: std.mem.Allocator, io: std.Io, log_path: []const u8)
         return "";
 }
 
+/// v3.x — Pre-flight selftest: validates the full RPC chain
+/// (import → connect → service_ready → ack → rpc_call → rpc_result) before
+/// starting the actual service. Spawns selftest.py with a unique service_id,
+/// polls the bridge registry, sends an rpc_call with handler=ping, and checks
+/// the result. If anything fails, surfaces the error immediately instead
+/// of waiting 30s for the real service to not register.
+fn runSelftest(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    ctx: *CodeExecCtx,
+) !void {
+    // Write the selftest script to the SDK dir.
+    const selftest_path = try std.fmt.allocPrint(allocator, "{s}/scratchpad/.selftest.py", .{ctx.sdk_dir});
+    {
+        const cwd = std.Io.Dir.cwd();
+        var f = try cwd.createFile(io, selftest_path, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, mcp_sdk_mod.selftest_py);
+    }
+
+    // Mint a unique service_id for the selftest.
+    var rand: [8]u8 = undefined;
+    try io.randomSecure(&rand);
+    const selftest_sid = try std.fmt.allocPrint(allocator, "selftest-{x}", .{rand});
+    defer allocator.free(selftest_sid);
+
+    // Build env for the selftest subprocess.
+    var selftest_env = std.process.Environ.Map.init(allocator);
+    defer selftest_env.deinit();
+    try selftest_env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+    try selftest_env.put("PYTHONPATH", try std.fmt.allocPrint(allocator, "{s}:{s}", .{ ctx.workspace_root, ctx.sdk_dir }));
+    try selftest_env.put("FRANKY_MCP_TOKEN", ctx.bridge.token_hex);
+    try selftest_env.put("FRANKY_MCP_SOCKET", ctx.bridge.socket_path);
+    try selftest_env.put("TMPDIR", "/tmp");
+    try selftest_env.put("FRANKY_SERVICE_ID", selftest_sid);
+
+    const selftest_script = try std.fmt.allocPrint(allocator, "{s}/scratchpad/.selftest.py", .{ctx.sdk_dir});
+    const selftest_argv = [_][]const u8{ "python3", "-s", "-B", selftest_script };
+
+    // Open a stderr log file for the selftest.
+    const selftest_stderr_log = try std.fmt.allocPrint(allocator, "{s}/scratchpad/{s}.stderr.log", .{ ctx.sdk_dir, selftest_sid });
+    var selftest_stderr_file: ?std.Io.File = std.Io.Dir.cwd().createFile(io, selftest_stderr_log, .{ .truncate = true, .read = true }) catch |err| {
+        log.log(.warn, "code_exec", "selftest", "failed to create stderr log: {s}", .{@errorName(err)});
+        return; // non-fatal: skip selftest
+    };
+    defer if (selftest_stderr_file) |f| f.close(io);
+
+    // Spawn the selftest process.
+    var selftest_child = std.process.spawn(io, .{
+        .argv = &selftest_argv,
+        .cwd = .{ .path = ctx.workspace_root },
+        .environ_map = &selftest_env,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = if (selftest_stderr_file) |f| .{ .file = f } else .pipe,
+        .pgid = 0,
+    }) catch |err| {
+        log.log(.warn, "code_exec", "selftest", "failed to spawn: {s}", .{@errorName(err)});
+        return; // non-fatal
+    };
+    const selftest_pid = selftest_child.id orelse return;
+    if (selftest_stderr_file) |*f| { f.close(io); selftest_stderr_file = null; }
+
+    // Start reaper for the selftest process.
+    const reaper_pid = selftest_pid;
+    _ = std.Thread.spawn(.{}, struct {
+        fn run(pid: std.posix.pid_t) void {
+            var status: c_int = 0;
+            _ = std.c.waitpid(pid, &status, 0);
+        }
+    }.run, .{reaper_pid}) catch {};
+
+    ctx.bridge.registerServicePid(io, selftest_sid, selftest_pid);
+
+    // Poll the bridge registry until registered or 5s timeout.
+    const poll_start = ai.stream.nowMillis();
+    const poll_deadline: i64 = 5000;
+    while (true) {
+        if (ctx.bridge.serviceHandlers(io, selftest_sid)) |_| {
+            break;
+        }
+        const elapsed = ai.stream.nowMillis() - poll_start;
+        if (elapsed > poll_deadline) {
+            log.log(.warn, "code_exec", "selftest", "selftest did not register within {d}ms", .{poll_deadline});
+            terminateProcessGroup(&selftest_child, selftest_pid, io, true);
+            const stderr_log = readStderrLog(allocator, io, selftest_stderr_log);
+            defer allocator.free(stderr_log);
+            const msg = if (stderr_log.len > 0)
+                try std.fmt.allocPrint(allocator, "RPC selftest failed to register within {d}ms.\n[stderr]\n{s}", .{ poll_deadline, stderr_log })
+            else
+                try std.fmt.allocPrint(allocator, "RPC selftest failed to register within {d}ms (no stderr)", .{poll_deadline});
+            defer allocator.free(msg);
+            log.log(.err, "code_exec", "selftest", "{s}", .{msg});
+            return; // non-fatal
+        }
+        const ts = std.c.timespec{ .sec = 0, .nsec = 100 * 1000 * 1000 };
+        _ = std.c.nanosleep(&ts, null);
+    }
+
+    // Send an rpc_call with handler=ping and check the result.
+    const call_id = selftest_sid;
+    var test_args: std.ArrayList(u8) = .empty;
+    defer test_args.deinit(allocator);
+    try test_args.appendSlice(allocator, "{\"pong\":true}");
+    const rpc_result = ctx.bridge.rpcCall(io, selftest_sid, "ping", test_args.items, call_id, 5000) catch |err| {
+        log.log(.err, "code_exec", "selftest", "rpc_call failed: {s}", .{@errorName(err)});
+        const stderr_log = readStderrLog(allocator, io, selftest_stderr_log);
+        defer allocator.free(stderr_log);
+        const msg = if (stderr_log.len > 0)
+            try std.fmt.allocPrint(allocator, "RPC selftest rpc_call failed: {s}.\n[stderr]\n{s}", .{ @errorName(err), stderr_log })
+        else
+            try std.fmt.allocPrint(allocator, "RPC selftest rpc_call failed: {s} (no stderr)", .{@errorName(err)});
+        defer allocator.free(msg);
+        log.log(.err, "code_exec", "selftest", "{s}", .{msg});
+        terminateProcessGroup(&selftest_child, selftest_pid, io, true);
+        return; // non-fatal
+    };
+    defer allocator.free(rpc_result);
+
+    if (std.mem.indexOf(u8, rpc_result, "\"pong\":true") == null and
+        std.mem.indexOf(u8, rpc_result, "\"pong\": true") == null)
+    {
+        log.log(.err, "code_exec", "selftest", "rpc_result missing pong: {s}", .{rpc_result});
+        terminateProcessGroup(&selftest_child, selftest_pid, io, true);
+        return; // non-fatal
+    }
+
+    log.log(.info, "code_exec", "selftest", "RPC selftest passed", .{});
+    terminateProcessGroup(&selftest_child, selftest_pid, io, true);
+}
+
 /// v3.x — serve:true mode. The child is a long-lived Python service that
 /// connects to the UDS bridge, sends `service_ready`, and loops on
 /// `rpc_call` frames. We do NOT wait for it to exit; instead we:
@@ -285,6 +416,13 @@ fn serveMode(
     const sid = serve_sid orelse return common.toolError(allocator, "serve_no_id", "internal error: serve_sid is null");
     errdefer allocator.free(sid);
 
+    // Pre-flight selftest: validate the full RPC chain (import, connect,
+    // service_ready, ack, rpc_call, rpc_result) before starting the actual
+    // service. Non-fatal: if it fails, logs the error but continues.
+    runSelftest(allocator, io, ctx) catch |err| {
+        const selftest_fmt = "selftest failed: {s}";
+        log.log(.warn, "code_exec", "selftest", selftest_fmt, .{@errorName(err)});
+    };
     // Kill any stale service with the same ID from a previous serve:true call.
     // This prevents the bridge from routing rpc_call frames to an old, dead
     // connection while the new process is still starting up.
@@ -483,6 +621,8 @@ fn ensureUiRuntime(allocator: std.mem.Allocator, io: std.Io, sdk_dir: []const u8
     // copy may be stale (e.g. from before the newline escaping fix).
     try mcp_sdk_mod.writeAtomic(allocator, io, sdk_dir, "_ui_runtime.py", mcp_sdk_mod.ui_runtime_py);
     try mcp_sdk_mod.writeAtomic(allocator, io, sdk_dir, "franky_ui_rpc.py", "import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _ui_runtime import handler, serve, _handlers, _sock\n");
+    // Write the selftest script (validates import + RPC chain before first real serve:true).
+    try mcp_sdk_mod.writeAtomic(allocator, io, sdk_dir, "scratchpad/.selftest.py", mcp_sdk_mod.selftest_py);
     // Verify the written file contains the tab-separated format
     // (the Python code uses "\t" which in the Zig source is literal backslash-t,
     // but in the generated Python file Python interprets \t as a tab).
