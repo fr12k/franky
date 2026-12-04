@@ -800,6 +800,7 @@ pub const system_prompt_block: []const u8 =
     \\ `@catalogId` (Phase 5): optional per-component string override for the catalog identifier.
     \\ Template `ChildList`s (Phase 5): in `children` arrays, `{"componentId":"row","path":"/items/0"}` expands from the data model at render time.
     \\ `action.functionCall` (Phase 5): Button actions may use `"functionCall":{"@call":"openUrl","args":{"url":"https://..."}}` as an alternative to `event` or `local` — runs a Basic Catalog function in the browser without an agent turn. An action must contain exactly one of `event`, `local`, or `functionCall`.
+    \\ v3.x sandbox RPC: `"functionCall":{"@call":"sandboxRpc","args":{"service":"<id>","handler":"<name>","arguments":{...},"targetDataPath":"/results"}}` POSTs to `/a2ui/rpc` — a LLM-free backend call to a Python service started via `code_exec serve:true`. The result is written to `targetDataPath` in the data model via SSE; components bound via `@path` re-render automatically. No agent turn.
     \\`appendDataModel` (franky extension for streaming): 
     \\`{"appendDataModel":{"path":"/stream/msg","delta":"..."}}` appends `delta` to
     \\the string at `path` (created when missing). Prefer it over repeated

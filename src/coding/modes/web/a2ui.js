@@ -24,6 +24,10 @@ window.A2UI = (function () {
         },
     });
 
+    // v3.x -- sandboxRpc is now handled natively by the franky-a2ui
+    // renderer (evaluateFunctionCall recognizes @call sandboxRpc
+    // and POSTs to /a2ui/rpc). No monkey-patch needed here.
+
     function render() {
         if (!surfaceEl) return;
         surfaceEl.textContent = "";
