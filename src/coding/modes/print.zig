@@ -462,7 +462,7 @@ fn runPrint(
     var sse_server_storage: sse_mod.SseBroadcaster = undefined;
     var sse_accept_thread: ?std.Thread = null;
     const sse_port: u16 = cfg.proxy_port orelse @as(u16, 8787);
-    var orchestrator_owned: ?[]u8 = null;
+    var orchestrator_owned: ?[]const u8 = null;
 
     if (orchestrator_url != null) {
         var addr = std.Io.net.IpAddress.parseIp4(default_sse_host, sse_port) catch {
@@ -508,7 +508,10 @@ fn runPrint(
                 resolved.active_role.toString(),
                 environ_map,
             );
-            orchestrator_owned = try allocator.dupe(u8, ourl);
+            // Borrow, don't dupe: `ourl` points into cfg/environ_map, which
+            // outlives this function. A `try` here would early-return past
+            // the accept-thread join + listener teardown in the defer below.
+            orchestrator_owned = ourl;
         }
     }
 
@@ -548,7 +551,7 @@ fn runPrint(
             if (!cfg.no_session) {
                 orchestrator.unregister(allocator, io, ourl, session_state.id(), environ_map);
             }
-            allocator.free(ourl);
+            // Borrowed from cfg/environ_map — not freed here.
         }
     }
 
