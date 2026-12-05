@@ -221,6 +221,10 @@ pub const AgentEventKind = enum {
     /// §6.13 — provider retry in progress.
     provider_retry,
     agent_error,
+    /// An MCP server needs OAuth authorization. Emitted during tool
+    /// discovery; carries the authorization URL (PKCE challenge +
+    /// state — safe to display, never a credential).
+    oauth_authorization,
 };
 
 pub const MessageUpdateDelta = union(enum) {
@@ -281,6 +285,14 @@ pub const AgentEvent = union(AgentEventKind) {
         http_status: ?u16 = null,
     },
     agent_error: ai.errors.ErrorDetails,
+    /// MCP OAuth consent prompt. The URL is the authorization URL —
+    /// safe to display (PKCE challenge + state, no credential).
+    /// String fields are owned and freed via `deinit`.
+    oauth_authorization: struct {
+        server_name: []const u8,
+        url: []const u8,
+        expires_in_s: u32,
+    },
 
     pub fn isTerminal(self: AgentEvent) bool {
         return switch (self) {
@@ -332,6 +344,10 @@ pub const AgentEvent = union(AgentEventKind) {
                 if (d.tool_code) |v| allocator.free(v);
                 if (d.provider_code) |v| allocator.free(v);
                 if (d.provider_message) |v| allocator.free(v);
+            },
+            .oauth_authorization => |o| {
+                allocator.free(o.server_name);
+                allocator.free(o.url);
             },
         }
     }

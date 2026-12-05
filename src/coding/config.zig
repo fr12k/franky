@@ -1633,7 +1633,11 @@ pub fn resolve(
     // each external MCP server, discover their tools, and append
     // them to the tool set. Tools are namespaced as `server__tool`.
     var mcp_client_ptr: ?*mcp_mod.McpClient = null;
-    const final_with_mcp = try discoverMcpTools(a, io, cfg, environ_map, all_final_tools, &mcp_client_ptr, .{});
+    const final_with_mcp = try discoverMcpTools(a, io, cfg, environ_map, all_final_tools, &mcp_client_ptr, .{ .authorize = .{
+        .on_authorization_url = mcpOAuthStderrSink,
+        .userdata = &io,
+        .interactive = true,
+    } });
 
     // v3.x — auto-mode MCP pre-filter: remove MCP tools that the
     // classifier would block (not in the safe allow-list) AND that
@@ -1895,6 +1899,23 @@ fn mcpToolsOnly(allocator: std.mem.Allocator, tools: []const at.AgentTool) []con
         }
     }
     return out;
+}
+
+/// Default MCP OAuth consent sink for terminal modes (TUI/print):
+/// print the authorization URL to stderr. The URL carries the PKCE
+/// challenge + state — safe to display, never a credential.
+fn mcpOAuthStderrSink(
+    userdata: ?*anyopaque,
+    server_name: []const u8,
+    url: []const u8,
+    timeout_seconds: u32,
+) void {
+    const io_ptr: *std.Io = @ptrCast(@alignCast(userdata.?));
+    const io = io_ptr.*;
+    var stderr_buf: [256]u8 = undefined;
+    var sw = std.Io.File.stderr().writer(io, &stderr_buf);
+    sw.interface.print("franky: authorize MCP server '{s}' (expires in {d}s):\n{s}\n", .{ server_name, timeout_seconds, url }) catch return;
+    sw.interface.flush() catch return;
 }
 
 /// Return a copy of `tools` with every `mcp__*` entry removed.

@@ -1054,7 +1054,10 @@ pub fn initSession(
             session.environ_map,
             session.tools,
             &session.mcp_client,
-            .{},
+            .{ .authorize = .{
+                .on_authorization_url = mcpOAuthAuthorizationSink,
+                .userdata = session,
+            } },
         );
     }
     errdefer if (session.mcp_client) |mc| mc.deinit();
@@ -2043,6 +2046,50 @@ fn fauxShim(ctx: ai.registry.StreamCtx) anyerror!void {
     }
     const fp: *ai.providers.faux.FauxProvider = @ptrCast(@alignCast(ctx.userdata.?));
     try fp.runSync(ctx.io, ctx.context, ctx.out);
+}
+
+// ─── MCP OAuth consent sink ──────────────────────────────────────
+//
+// Called (possibly from a discovery worker thread) when an MCP
+// server needs OAuth authorization. Broadcasts an
+// `oauth_authorization` SSE event so the web UI renders a clickable
+// link. Only calls mutex-protected broadcastEvent* — never touches
+// other session state.
+fn mcpOAuthAuthorizationSink(
+    userdata: ?*anyopaque,
+    server_name: []const u8,
+    url: []const u8,
+    timeout_seconds: u32,
+) void {
+    const session: *Session = @ptrCast(@alignCast(userdata.?));
+    const allocator = session.allocator;
+
+    const owned_name = allocator.dupe(u8, server_name) catch return;
+    const owned_url = allocator.dupe(u8, url) catch {
+        allocator.free(owned_name);
+        return;
+    };
+    const ev: at.AgentEvent = .{ .oauth_authorization = .{
+        .server_name = owned_name,
+        .url = owned_url,
+        .expires_in_s = timeout_seconds,
+    } };
+    const frame = sse_mod.renderFrame(allocator, ev) catch {
+        ev.deinit(allocator);
+        return;
+    };
+    defer allocator.free(frame);
+    if (session.hasHtmlSubscriber()) {
+        const html_frame = sse_mod.renderFrameHtml(allocator, ev) catch null;
+        defer if (html_frame) |hf| allocator.free(hf);
+        if (html_frame) |hf| {
+            session.broadcastEventDual(allocator, frame, hf);
+            ev.deinit(allocator);
+            return;
+        }
+    }
+    session.broadcastEvent(allocator, frame);
+    ev.deinit(allocator);
 }
 
 // ─── §6.6 — sub-agent progress forwarding ────────────────────────
