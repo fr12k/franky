@@ -1633,9 +1633,10 @@ pub fn resolve(
     // each external MCP server, discover their tools, and append
     // them to the tool set. Tools are namespaced as `server__tool`.
     var mcp_client_ptr: ?*mcp_mod.McpClient = null;
+    var io_mut = io;
     const final_with_mcp = try discoverMcpTools(a, io, cfg, environ_map, all_final_tools, &mcp_client_ptr, .{ .authorize = .{
         .on_authorization_url = mcpOAuthStderrSink,
-        .userdata = &io,
+        .userdata = &io_mut,
         .interactive = true,
     } });
 
