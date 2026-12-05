@@ -1633,7 +1633,7 @@ pub fn resolve(
     // each external MCP server, discover their tools, and append
     // them to the tool set. Tools are namespaced as `server__tool`.
     var mcp_client_ptr: ?*mcp_mod.McpClient = null;
-    const final_with_mcp = try discoverMcpTools(a, io, cfg, environ_map, all_final_tools, &mcp_client_ptr);
+    const final_with_mcp = try discoverMcpTools(a, io, cfg, environ_map, all_final_tools, &mcp_client_ptr, .{});
 
     // v3.x — auto-mode MCP pre-filter: remove MCP tools that the
     // classifier would block (not in the safe allow-list) AND that
@@ -1912,6 +1912,9 @@ fn stripMcpTools(allocator: std.mem.Allocator, tools: []const at.AgentTool) ![]a
 /// tools from external servers, and appends them to `base_tools`.
 /// Returns the combined tool slice and sets `mcp_client_ptr` if any
 /// MCP tools were found. All allocation on `arena`.
+/// `mcp_options` carries the OAuth cache-dir + per-mode consent sink;
+/// pass `.{}` for the defaults (no sink → the authorization URL is
+/// logged).
 pub fn discoverMcpTools(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -1919,6 +1922,7 @@ pub fn discoverMcpTools(
     environ_map: *const std.process.Environ.Map,
     base_tools: []const at.AgentTool,
     mcp_client_ptr: *?*mcp_mod.McpClient,
+    mcp_options: mcp_mod.client.McpOptions,
 ) ![]const at.AgentTool {
     mcp_client_ptr.* = null;
 
@@ -1938,6 +1942,13 @@ pub fn discoverMcpTools(
         return base_tools;
     }
 
+    // Resolve the OAuth token cache dir once (env → FRANKY_HOME →
+    // HOME fallback; null → cache off, tokens live for the session).
+    var opts = mcp_options;
+    if (opts.cache_dir == null) {
+        opts.cache_dir = mcp_mod.oauth.resolveCacheDir(arena, environ_map) catch null;
+    }
+
     var mcp_cancel: ai.stream.Cancel = .{};
     const mcp_client = try arena.create(mcp_mod.McpClient);
     const mcp_tools = mcp_mod.client.discoverTools(
@@ -1947,6 +1958,7 @@ pub fn discoverMcpTools(
         environ_map,
         &mcp_cancel,
         mcp_client,
+        opts,
     ) catch |err| {
         ai.log.log(.err, "mcp", "discover", "discoverTools failed: {s}", .{@errorName(err)});
         return base_tools;

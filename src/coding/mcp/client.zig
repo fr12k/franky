@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const config_mod = @import("config.zig");
+const oauth_mod = @import("oauth.zig");
 const jh = @import("json_helpers.zig");
 const at = @import("../../agent/types.zig");
 const ai = @import("../../ai/mod.zig");
@@ -45,6 +46,27 @@ pub const McpToolCtx = struct {
     /// `Mcp-Session-Id` header. Sent on all subsequent requests.
     /// null when the server doesn't require session management.
     session_id: ?[]const u8 = null,
+    /// OAuth session state when the server has an `oauth` config
+    /// block. Holds the in-memory grant; on a 401 the access token
+    /// is refreshed once under `mutex` and the request retried.
+    oauth_session: ?*OAuthSession = null,
+};
+
+/// Per-server OAuth session state (blueprint's
+/// `persistingTokenSource`). Allocated on the session arena.
+pub const OAuthSession = struct {
+    server_name: []const u8,
+    cache_dir: ?[]const u8,
+    /// Session arena — refreshed grants are duped into it.
+    grant_arena: std.mem.Allocator,
+    /// Current in-memory grant. All reads/writes under `mutex`.
+    grant: oauth_mod.Grant,
+    /// Serializes refresh across concurrent tool calls.
+    mutex: std.Io.Mutex = .init,
+    /// The refresh token observed at session setup — used as the
+    /// merge-on-save baseline so a concurrent process's rotation
+    /// is never clobbered.
+    prior_refresh_token: ?[]const u8,
 };
 
 /// Per-session MCP client state. Holds the arena-allocated tool
@@ -67,6 +89,15 @@ pub const McpClient = struct {
 ///   3. For each remote tool, create an `McpToolCtx` + `AgentTool`
 ///      wrapper with a namespaced name: `mcp__<server>__<tool>`.
 ///
+/// Options threaded from the mode layer (cache dir + consent sink).
+pub const McpOptions = struct {
+    /// OAuth token cache directory; null → cache off (tokens live
+    /// for the session only).
+    cache_dir: ?[]const u8 = null,
+    /// OAuth consent options (per-mode authorization-URL sink).
+    authorize: oauth_mod.AuthorizeOptions = .{},
+};
+
 /// Returns the `AgentTool` slice (allocated on `arena`) and fills
 /// `client_out` with the tool contexts. On per-server failure, logs
 /// a warning and continues with the remaining servers.
@@ -79,6 +110,7 @@ pub fn discoverTools(
     environ_map: ?*const std.process.Environ.Map,
     cancel: *stream_mod.Cancel,
     client_out: *McpClient,
+    options: McpOptions,
 ) ![]at.AgentTool {
     // Initialize to safe empty state — callers may read this even
     // if discoverTools returns an empty slice or all servers fail.
@@ -96,13 +128,43 @@ pub fn discoverTools(
 
         log.log(.info, "mcp-client", "discover", "connecting to {s}", .{srv.name});
 
+        // OAuth: authorize before initialize and append the bearer
+        // token to this server's headers. On consent timeout / auth
+        // failure, log + skip the server (same as other per-server
+        // failures).
+        var oauth_session: ?*OAuthSession = null;
+        var srv_eff = srv;
+        if (srv.oauth != null) {
+            const outcome = oauth_mod.authorize(arena, io, &srv, environ_map, options.cache_dir, options.authorize) catch |err| {
+                log.log(.warn, "mcp-client", "discover", "oauth authorize failed for {s}: {s}", .{ srv.name, @errorName(err) });
+                continue;
+            };
+            log.log(.info, "mcp-client", "discover", "oauth {s} for {s}", .{ @tagName(outcome.cache_action), srv.name });
+
+            const session = try arena.create(OAuthSession);
+            session.* = .{
+                .server_name = srv.name,
+                .cache_dir = options.cache_dir,
+                .grant_arena = arena,
+                .grant = outcome.grant,
+                .prior_refresh_token = outcome.grant.refresh_token,
+            };
+            oauth_session = session;
+
+            const bearer = try std.fmt.allocPrint(arena, "Bearer {s}", .{outcome.grant.access_token});
+            const headers = try arena.alloc(config_mod.ServerConfig.Header, srv.headers.len + 1);
+            @memcpy(headers[0..srv.headers.len], srv.headers);
+            headers[srv.headers.len] = .{ .name = "authorization", .value = bearer };
+            srv_eff.headers = headers;
+        }
+
         // Initialize the remote server. Capture the Mcp-Session-Id
         // from the response header for subsequent requests.
         var session_id: ?[]const u8 = null;
         const init_result = callRemote(
             arena,
             io,
-            srv,
+            srv_eff,
             environ_map,
             cancel,
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"franky\",\"version\":\"0.29.0\"}}}",
@@ -122,7 +184,7 @@ pub fn discoverTools(
         _ = callRemote(
             arena,
             io,
-            srv,
+            srv_eff,
             environ_map,
             cancel,
             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
@@ -136,7 +198,7 @@ pub fn discoverTools(
         const list_result = callRemote(
             arena,
             io,
-            srv,
+            srv_eff,
             environ_map,
             cancel,
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}",
@@ -208,6 +270,7 @@ pub fn discoverTools(
                 .server_name = srv.name,
                 .environ_map = environ_map,
                 .session_id = session_id,
+                .oauth_session = oauth_session,
             };
 
             try tools.append(arena, at.AgentTool{
@@ -223,6 +286,44 @@ pub fn discoverTools(
     }
 
     return tools.toOwnedSlice(arena);
+}
+
+/// Refresh the OAuth session's grant once under the session mutex
+/// (double-checked: a concurrent call may already have refreshed)
+/// and persist via the merge-on-save path. Returns false on failure.
+fn refreshOAuthSession(
+    session: *OAuthSession,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: ?*const std.process.Environ.Map,
+) bool {
+    var refresh_arena = std.heap.ArenaAllocator.init(allocator);
+    defer refresh_arena.deinit();
+    const ra = refresh_arena.allocator();
+
+    session.mutex.lockUncancelable(io);
+    defer session.mutex.unlock(io);
+
+    const new_grant = oauth_mod.tryRefresh(ra, io, &session.grant, environ_map) catch |err| {
+        log.log(.warn, "mcp-client", "oauth", "refresh failed for {s}: {s}", .{ session.server_name, @errorName(err) });
+        return false;
+    };
+
+    if (session.cache_dir) |cd| {
+        oauth_mod.saveGrant(ra, io, cd, session.server_name, &new_grant, session.prior_refresh_token) catch |err| {
+            log.log(.warn, "mcp-client", "oauth", "persist after refresh failed for {s}: {s}", .{ session.server_name, @errorName(err) });
+        };
+    }
+
+    // Swap the in-memory grant (duped into the session arena so it
+    // outlives this refresh arena).
+    const dupe_arena = session.grant_arena;
+    session.grant = new_grant.dupe(dupe_arena) catch {
+        log.log(.warn, "mcp-client", "oauth", "grant dupe failed for {s}", .{session.server_name});
+        return false;
+    };
+    session.prior_refresh_token = session.grant.refresh_token;
+    return true;
 }
 
 /// Execute function for MCP-proxied tools. Sends a `tools/call`
@@ -274,14 +375,53 @@ pub fn callTool(
     try req_buf.appendSlice(allocator, safe_args);
     try req_buf.appendSlice(allocator, "}}");
 
-    const response = callRemote(allocator, io, .{
+    var call_srv: config_mod.ServerConfig = .{
         .name = ctx.server_name,
         .transport = .http,
         .url = ctx.url,
         .headers = ctx.headers,
-    }, ctx.environ_map, cancel, req_buf.items, ctx.session_id, null) catch |err| {
-        log.log(.err, "mcp-client", "call", "tools/call to {s} failed: {s}", .{ ctx.server_name, @errorName(err) });
-        return common.toolError(allocator, "mcp_remote", @errorName(err));
+    };
+    const response = callRemote(allocator, io, call_srv, ctx.environ_map, cancel, req_buf.items, ctx.session_id, null) catch |err| blk: {
+        // 401 with an OAuth session → refresh once under the session
+        // mutex, persist via merge-on-save, retry the request once
+        // with the new token. Still 401 → propagate (mirrors the
+        // blueprint's "transport calls Authorize on every 401").
+        if (err != error.Unauthorized) {
+            log.log(.err, "mcp-client", "call", "tools/call to {s} failed: {s}", .{ ctx.server_name, @errorName(err) });
+            return common.toolError(allocator, "mcp_remote", @errorName(err));
+        }
+        const session = ctx.oauth_session orelse {
+            log.log(.err, "mcp-client", "call", "tools/call to {s} failed: {s}", .{ ctx.server_name, @errorName(err) });
+            return common.toolError(allocator, "mcp_remote", @errorName(err));
+        };
+        if (!refreshOAuthSession(session, allocator, io, ctx.environ_map)) {
+            return common.toolError(allocator, "mcp_remote", "oauth refresh failed");
+        }
+        // Rebuild the call with the fresh bearer header. `headers_buf`
+        // must outlive callRemote — stack alloca via a fixed buffer
+        // is fine (header count is small).
+        session.mutex.lockUncancelable(io);
+        const access_token = allocator.dupe(u8, session.grant.access_token) catch {
+            session.mutex.unlock(io);
+            return common.toolError(allocator, "mcp_remote", "out of memory");
+        };
+        session.mutex.unlock(io);
+        defer allocator.free(access_token);
+
+        const bearer = std.fmt.allocPrint(allocator, "Bearer {s}", .{access_token}) catch
+            return common.toolError(allocator, "mcp_remote", "out of memory");
+        defer allocator.free(bearer);
+        const headers = allocator.alloc(config_mod.ServerConfig.Header, ctx.headers.len + 1) catch
+            return common.toolError(allocator, "mcp_remote", "out of memory");
+        defer allocator.free(headers);
+        @memcpy(headers[0..ctx.headers.len], ctx.headers);
+        headers[ctx.headers.len] = .{ .name = "authorization", .value = bearer };
+        call_srv.headers = headers;
+
+        break :blk callRemote(allocator, io, call_srv, ctx.environ_map, cancel, req_buf.items, ctx.session_id, null) catch |retry_err| {
+            log.log(.err, "mcp-client", "call", "tools/call to {s} failed after oauth retry: {s}", .{ ctx.server_name, @errorName(retry_err) });
+            return common.toolError(allocator, "mcp_remote", @errorName(retry_err));
+        };
     };
     defer allocator.free(response);
 

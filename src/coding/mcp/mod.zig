@@ -12,6 +12,8 @@
 
 pub const config = @import("config.zig");
 pub const client = @import("client.zig");
+/// OAuth 2.1 + PKCE authorization for HTTP MCP servers.
+pub const oauth = @import("oauth.zig");
 /// Shared JSON helpers — used by both client.zig and modes/mcp.zig
 /// to avoid duplicating appendJsonStr / renderJson / splitCsv.
 pub const json = @import("json_helpers.zig");

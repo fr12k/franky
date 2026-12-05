@@ -3,7 +3,41 @@
 How to implement the [mcp-oauth2 blueprint](mcp-oauth2-blueprint.md) in
 franky's Zig MCP client. This document maps each blueprint concept to the
 existing code and defines the concrete modules, types, and integration
-points. Status: **plan, not started**.
+points. Status: **in progress — M1 + M2 done, M3 partially done**.
+
+Implementation status (updated as we go):
+
+- **M1 — types + cache: DONE.** `src/coding/mcp/oauth.zig` (types, PKCE
+  helpers, token cache with 0600 tempfile+fsync+rename, merge-on-save),
+  `config.zig` parses the `"oauth"` block incl. empty-object = dynamic
+  registration and `${VAR}` expansion of client credentials. Tests cover
+  grant round-trip, skew expiry, origin/URL/percent helpers, PKCE RFC 7636
+  test vector, cache save/load/drop, rotation-race merge, null-refresh
+  preservation, corrupt-file handling.
+- **M2 — discovery + refresh: DONE.** RFC 9728 + RFC 8414 discovery with
+  fallback endpoint paths, `tryRefresh` (merge semantics, `invalid_grant`
+  → drop cache), `OAuthSession` in `client.zig`, authorize-before-
+  initialize in `discoverTools`, 401 → refresh-under-mutex → single retry
+  in `callTool`. `discoverMcpTools` in `config.zig` resolves the cache dir
+  (`FRANKY_MCP_TOKEN_DIR` → `FRANKY_HOME/mcp-oauth` → `~/.franky/mcp-oauth`)
+  and threads `McpOptions`.
+- **M3 — full consent flow: mostly DONE.** Loopback receiver (ephemeral
+  127.0.0.1 bind or validated configured redirect), PKCE, RFC 7591 dynamic
+  registration, OS browser opener (argv, no shell), code exchange, consent
+  timeout. The `on_authorization_url` sink plumbing is in place; the
+  per-mode sinks (proxy SSE event + web banner, rpc notification, stderr
+  printer) are wired through `McpOptions` — currently all call sites pass
+  the default (log) sink; the dedicated SSE/rpc events are TODO.
+  End-to-end stub-AS test: TODO.
+- **M4 — polish: TODO.** README + `--help` docs, `FRANKY_MCP_TOKEN_DIR`
+  docs, optional `--mcp-oauth-login`, real-server validation.
+
+Deviations from the original plan text below: the 401-retry lives in
+`callTool` (not `callRemote`); `buildAuthorizationUrl` uses a `?`-then-`&`
+query builder; `state` compare uses a local fixed-width constant-time
+helper (`std.crypto.timing_safe.eql` is arrays-only in Zig 0.17);
+`OAuthSession` carries `grant_arena` so refreshed grants can be duped
+into the session arena.
 
 ## Existing assets (what we reuse)
 

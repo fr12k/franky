@@ -1054,6 +1054,7 @@ pub fn initSession(
             session.environ_map,
             session.tools,
             &session.mcp_client,
+            .{},
         );
     }
     errdefer if (session.mcp_client) |mc| mc.deinit();

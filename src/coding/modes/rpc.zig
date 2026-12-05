@@ -455,7 +455,7 @@ fn initSession(
     // v0.30.0 — discover MCP tools before finalizeToolSet so that
     // subagent ctx's parent_tools includes mcp__ tools.
     const tools_before_finalize = try config_mod.discoverMcpTools(
-        ra, io, cfg, session.environ_map, session.tools, &session.mcp_client,
+        ra, io, cfg, session.environ_map, session.tools, &session.mcp_client, .{},
     );
     session.tools = tools_before_finalize;
 
