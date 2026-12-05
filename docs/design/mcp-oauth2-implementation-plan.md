@@ -351,6 +351,34 @@ it only calls the injected sink.
    docs, optional `--mcp-oauth-login` (also the remote-browser proxy
    workaround), real-server validation (e.g. Atlassian MCP).
 
+### Size estimate (rough)
+
+Calibrated against comparable franky modules (`security/auth.zig` = 605
+lines incl. 11 tests; `mcp/client.zig` = 565; `mcp_bridge.zig` = 483;
+`sse.zig` = 485). Lines are total file lines including doc comments and
+tests; production-to-test ratio in this codebase is roughly 2:1.
+
+| Component | New (LOC) | Modified (LOC) | Notes |
+|---|---|---|---|
+| `src/coding/mcp/oauth.zig` (new) | **~900–1,100** | — | Types ~100; token cache (load/save/merge, 0600, §H.1 check) ~200; discovery ~120; PKCE + URL build ~80; loopback receiver + consent wait ~200; exchange + dynamic registration ~150; stub-AS tests ~250–400. The big unknown is Zig 0.17 `std.Io` TCP-accept ergonomics — the receiver is the riskiest section. |
+| `src/coding/mcp/config.zig` | ~80 | ~20 | `OAuthConfig` struct + `"oauth"` block parsing + tests. |
+| `src/coding/mcp/client.zig` | ~120 | ~40 | `OAuthSession`, authorize-before-initialize in `discoverTools`, 401→refresh→single-retry in `callRemote`/`callTool`, tests. |
+| `src/coding/config.zig` (wiring) | ~60 | ~20 | cache-dir resolution, `McpOptions`, sink plumbing in `discoverMcpTools`. |
+| `src/agent/types.zig` + `src/coding/sse.zig` | ~70 | ~15 | `oauth_authorization` event kind + `renderFrame`/`renderFrameHtml` arms + tests. |
+| Proxy web UI (embedded JS/HTML in `proxy.zig` assets) | ~80 | ~10 | Banner rendering, countdown, dismiss-on-success. |
+| rpc notification (`src/coding/modes/rpc.zig`) | ~40 | ~10 | `mcp/oauthAuthorization` server→client notification. |
+| CLI + docs (`cli.zig`, README) | ~50 | ~30 | `FRANKY_MCP_TOKEN_DIR` help text, README section, optional `--mcp-oauth-login` (~+80 if built). |
+| **Total** | **~1,400–1,700 new** | **~150 modified** | across ~8 files. |
+
+Per milestone: **M1 ≈ 350–450** (pure logic, no network — cheapest),
+**M2 ≈ 300–350**, **M3 ≈ 550–650** (receiver + full flow + sinks — the
+bulk), **M4 ≈ 100–200**. For comparison, the entire existing MCP client
+feature (config + client + bridge + sdk glue) is ~1,300 lines, so OAuth
+support roughly **doubles** the MCP subsystem. The estimate excludes any
+sandbox/container distribution work (out of scope per above) and assumes
+no external OAuth dependency is vendored — everything is hand-rolled on
+`std.crypto` + the vendored HTTP client.
+
 ### Explicit non-goals (v1)
 
 - Sandbox/container token distribution (blueprint's worker side).
