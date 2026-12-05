@@ -31,11 +31,24 @@ process that discovers MCP tools is the same one that later calls them. So:
 - What we take is the core: the OAuth 2.1 + PKCE flow, the on-disk token
   cache with client registration, proactive refresh, and the
   rotation-race-safe merge on save.
-- franky is interactive: instead of "surface the URL in a headless report",
-  we **print the authorization URL to stderr** and optionally open a browser
-  (`open_browser` flag). In `--mode print`/rpc/proxy (non-interactive),
-  print the URL and fail the server with a clear message if the consent
-  times out.
+- The authorization URL is surfaced per-mode through an injected
+  `on_authorization_url` callback (see §3.1):
+  - **Interactive TUI**: print the URL to stderr and optionally open a
+    browser (`open_browser` flag).
+  - **Proxy mode (web browser UI)**: franky already runs an HTTP server with
+    a browser UI, so the link is shown **clickable in the web UI** — broadcast
+    as an SSE event to `/events` subscribers (new `oauth_authorization` event
+    kind) and rendered as a prominent `<a target="_blank">` banner. The user
+    clicks, consents in a new tab, and the loopback receiver completes the
+    flow without the user leaving franky. **Loopback caveat:** the callback
+    lands on `127.0.0.1` of the machine running the franky process — if the
+    browser is on a different host than the proxy, the redirect is
+    unreachable; that deployment must seed the cache out-of-band
+    (e.g. `--mcp-oauth-login` on the proxy host). Same-host browser+proxy
+    (the common dev setup) works end-to-end.
+  - **Print / rpc (headless)**: print the URL to stderr (rpc: also emit it as
+    a JSON-RPC notification so a driving client can display it); fail the
+    server with a clear message if the consent times out.
 
 ## Target design
 
@@ -121,8 +134,25 @@ pub fn authorize(
     server: *const config_mod.ServerConfig, // has .oauth != null
     environ_map: ?*const std.process.Environ.Map,
     cache_dir: ?[]const u8,   // null → cache off
-    interactive: bool,        // false in print/rpc/proxy headless contexts
+    opts: AuthorizeOptions,
 ) !AuthorizeOutcome
+
+pub const AuthorizeOptions = struct {
+    /// true in the interactive TUI (enables OS browser opener);
+    /// false in print/rpc/proxy contexts.
+    interactive: bool = false,
+    /// Called exactly once per consent attempt with the authorization
+    /// URL (contains PKCE challenge + state — safe to display, NOT a
+    /// credential). Each mode installs its own sink; must be
+    /// thread-safe (proxy broadcasts under its events mutex).
+    on_authorization_url: ?*const fn (
+        userdata: ?*anyopaque,
+        server_name: []const u8,
+        url: []const u8,
+        timeout_seconds: u32,
+    ) void = null,
+    userdata: ?*anyopaque = null,
+};
 ```
 
 Steps (checklist order):
@@ -157,18 +187,40 @@ Steps (checklist order):
    advertised in `scopes_supported` (blueprint's `RequestRefreshToken`).
    `resource` (RFC 8707) = the MCP server URL — several MCP authorization
    servers require it.
-6. **Consent.** Print the URL to stderr:
-   `franky: authorize MCP server '<name>': <url>`; if `open_browser` and
-   interactive and the URL is http(s), spawn the OS opener
-   (`open`/`xdg-open`/`rundll32 url`) as a single argv element, no shell,
-   best-effort. Wait up to `callback_timeout_seconds` (default 120) on the
-   accept loop for `GET /callback?code=…&state=…[&iss=…]` or `?error=…`.
-   Validate `state` (constant-time compare); validate `iss` when both sides
-   provide one. Respond with a tiny HTML page: "Authorization received; you
-   can close this window."
-   Timeout/headless → `error.OAuthConsentTimeout`; caller reports
+6. **Consent.** Invoke `opts.on_authorization_url` (every mode shows the
+   link its own way — see §3.1); the TUI sink additionally prints
+   `franky: authorize MCP server '<name>': <url>` to stderr. If
+   `open_browser` and interactive and the URL is http(s), spawn the OS
+   opener (`open`/`xdg-open`/`rundll32 url`) as a single argv element, no
+   shell, best-effort. Wait up to `callback_timeout_seconds` (default 120)
+   on the accept loop for `GET /callback?code=…&state=…[&iss=…]` or
+   `?error=…`. Validate `state` (constant-time compare); validate `iss` when
+   both sides provide one. Respond with a tiny HTML page: "Authorization
+   received; you can close this window."
+   Timeout → `error.OAuthConsentTimeout`; caller reports
    `state = "timed out waiting for the user to authorize"` and skips the
    server (does not abort the session).
+
+### 3.1 Surfacing the authorization URL per mode
+
+The OAuth wait is already fully asynchronous (accept loop on the loopback
+listener with a timeout), so no mode needs to block its UI — the consent
+happens in a *different* tab/window and the callback arrives on franky's own
+listener.
+
+| Mode | Sink implementation |
+|---|---|
+| Interactive TUI | Print URL to stderr (+ optional OS browser open). |
+| **Proxy (browser UI)** | New `AgentEventKind.oauth_authorization` `{server_name, url, expires_in_s}` → `sse_mod.renderFrame` → `session.broadcastEvent`; the web UI renders a clickable banner (`<a href target="_blank" rel="noopener">Authorize ‹server›</a>`), `renderFrameHtml` emits the htmx variant. The link is *only* broadcast, never logged with tokens. Loopback caveat: works when browser and proxy share a host; remote-browser deployments seed the cache via `--mcp-oauth-login` on the proxy host. |
+| Print | Print URL to stderr, keep waiting for the callback (the user may still complete consent in any browser on the same host). |
+| rpc | Emit a JSON-RPC server→client notification `mcp/oauthAuthorization` `{server_name, url, expires_in_s}` so the driving client renders it however it wants. |
+
+`AgentEventKind` gains the `oauth_authorization` variant (in
+`src/agent/types.zig`) with matching `renderFrame`/`renderFrameHtml` arms in
+`src/coding/sse.zig`; the proxy session's broadcast path
+(`broadcastEvent`/`broadcastEventDual` in `src/coding/modes/proxy.zig:740`)
+is reused unchanged — the OAuth module never touches session state directly,
+it only calls the injected sink.
 7. **Exchange.** `POST token_endpoint`, form body:
    `grant_type=authorization_code&code&redirect_uri&code_verifier&client_id
    [&client_secret]`. Parse `{access_token, refresh_token?, expires_in?,
@@ -234,22 +286,31 @@ Steps (checklist order):
 
 **`src/coding/config.zig` — `discoverMcpTools`**
 - Compute `cache_dir` once (env → FRANKY_HOME → HOME fallback) and pass it
-  through to `client.discoverTools` (signature gains a `cache_dir: ?[]const u8`
-  and `interactive: bool` param — or bundle into a small `McpOptions` struct
-  to avoid more positional args).
-- `interactive` = `false` for `--mode print`, rpc, proxy headless; `true` for
-  interactive TUI. (Determined at the call sites; default `false` is safe.)
+  through to `client.discoverTools` (signature gains a small `McpOptions`
+  struct carrying `cache_dir` + `AuthorizeOptions` — no new positional args).
+- Each mode's call site installs the §3.1 sink: proxy wraps
+  `session.broadcastEvent` (userdata = `*Session`), rpc wraps its
+  notification writer, TUI/print install the stderr printer.
 
 **CLI (`src/coding/config/cli.zig`)**
 - No new flags required for the core flow. Optional later: `--mcp-oauth-login
   <server>` to run consent standalone (warms the cache without starting a
-  session) — deferred, nice-to-have.
+  session) — also the documented workaround for proxy deployments where the
+  browser is not on the proxy host. Deferred, nice-to-have.
 - Env var `FRANKY_MCP_TOKEN_DIR` documented next to `FRANKY_HOME`.
+
+**Web UI (`src/coding/modes/proxy.zig` assets + `src/coding/sse.zig`)**
+- `AgentEventKind.oauth_authorization` handled in the embedded JS: on
+  receiving the event, show a dismissible banner with the clickable link and
+  the timeout countdown; hide it when any subsequent event for that server
+  arrives (success) or on an `agent_error` carrying the consent timeout.
 
 ### Security rules (carried from the blueprint + §H.1)
 
 - Tokens/secrets never in env vars of spawned processes, never in logs or
-  reports. Only the authorization URL is printed.
+  reports. Only the authorization URL is surfaced (stderr / SSE event /
+  JSON-RPC notification) — it carries the PKCE *challenge* (not the
+  verifier) and `state`, neither of which is a credential.
 - Cache files `0o600`; refuse to read world/group-readable files (POSIX).
 - Redirect URL must be `http` on a loopback host; enforced.
 - `state` validated constant-time; PKCE `S256` mandatory.
@@ -284,9 +345,11 @@ Steps (checklist order):
    retry in `client.zig`. Lets existing cached tokens (hand-seeded) work.
 3. **M3 — full consent flow.** Loopback receiver, PKCE, dynamic
    registration, browser open, exchange. End-to-end against a stub AS.
+   Includes the §3.1 sinks: stderr printer, `oauth_authorization` SSE event
+   + web-UI banner in proxy mode, rpc notification.
 4. **M4 — polish.** Docs (README + `--help`), `FRANKY_MCP_TOKEN_DIR`
-   docs, optional `--mcp-oauth-login`, real-server validation
-   (e.g. Atlassian MCP).
+   docs, optional `--mcp-oauth-login` (also the remote-browser proxy
+   workaround), real-server validation (e.g. Atlassian MCP).
 
 ### Explicit non-goals (v1)
 
