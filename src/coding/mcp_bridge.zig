@@ -23,7 +23,6 @@
 //! in-sandbox without each payload entering the context window.
 
 const std = @import("std");
-const posix = std.posix;
 const at = @import("../agent/types.zig");
 const ai = @import("../ai/mod.zig");
 const mcp_client = @import("mcp/client.zig");

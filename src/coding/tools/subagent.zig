@@ -176,6 +176,9 @@ fn subagentProgressHandler(userdata: ?*anyopaque, ev: at.AgentEvent) void {
 
     switch (ev) {
         .turn_start, .turn_end, .provider_retry => {},
+        // OAuth consent prompts surface only at the parent session
+        // level (discovery happens before any subagent runs).
+        .oauth_authorization => {},
         .tool_execution_start => |s| {
             // Store name by call_id so tool_execution_end can include it.
             fwd.names_mutex.lockUncancelable(fwd.io);

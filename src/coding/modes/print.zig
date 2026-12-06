@@ -23,19 +23,14 @@ const at = agent.types;
 const tools_mod = franky.coding.tools;
 const role_mod = franky.coding.role;
 const permissions_mod = franky.coding.permissions;
-const session_mod = franky.coding.session;
 const cli_mod = franky.coding.cli;
 const profiles_mod = franky.coding.profiles;
 const auth_mod = franky.coding.auth;
 const settings_mod = franky.coding.settings;
 const models_mod = franky.coding.models;
-const branching_mod = franky.coding.branching;
 const compression_mod = franky.coding.compression;
 const skills_mod = franky.coding.skills;
 const instructions_mod = franky.coding.instructions;
-const slash_mod = franky.coding.slash;
-const extensions_mod = franky.coding.extensions;
-const ext_catalog = franky.coding.extensions_builtin.catalog;
 const config_mod = franky.coding.config.resolver;
 const session_create = franky.coding.session.create;
 const sse_mod = @import("../sse.zig");
@@ -78,6 +73,13 @@ pub fn run(
     // can still upgrade itself.
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "update")) {
         return runUpdate(allocator, io, environ_map, argv[2..]);
+    }
+    // `franky mcp-oauth-login --mcp-configs f.json <server>` —
+    // standalone consent flow that warms the OAuth token cache and
+    // exits without starting a session. Documented workaround for
+    // proxy/headless hosts where the browser is not on the proxy host.
+    if (argv.len >= 2 and std.mem.eql(u8, argv[1], "mcp-oauth-login")) {
+        return runMcpOauthLogin(allocator, io, environ_map, argv[2..]);
     }
     var cfg = cli_mod.parse(allocator, argv) catch |e| switch (e) {
         error.MissingValue => return exitWithMessage(io, "missing value for flag; see --help\n", 2),
@@ -1945,6 +1947,113 @@ fn exitFmtErr(
     const msg = try std.fmt.allocPrint(allocator, fmt, args);
     defer allocator.free(msg);
     return exitWithMessage(io, msg, code);
+}
+
+const mcp_oauth_login_usage =
+    \\Usage: franky mcp-oauth-login --mcp-configs FILES <server>
+    \\
+    \\Run the OAuth 2.1 consent flow for the named MCP server and store
+    \\the resulting grant in the token cache, then exit. No session is
+    \\started. Use this to warm the cache on a host that has a browser
+    \\when the agent itself runs headless (e.g. behind the web proxy).
+    \\
+    \\  --mcp-configs FILES      Comma-separated MCP config files (JSON
+    \\                           with `mcpServers` key). Repeatable.
+    \\
+    \\The cache directory resolves to $FRANKY_MCP_TOKEN_DIR, else
+    \\$FRANKY_HOME/mcp-oauth, else ~/.franky/mcp-oauth.
+    \\
+;
+
+/// Handle `franky mcp-oauth-login [...]`. Owns its own arena so it
+/// doesn't share lifetime with the main `Config`. The consent sink
+/// prints the authorization URL to stderr (the user opens it manually
+/// or via `open_browser`).
+fn runMcpOauthLogin(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *std.process.Environ.Map,
+    args: []const []const u8,
+) !void {
+    {
+        const log_level = resolveLogLevelMap(environ_map);
+        ai.log.init(io, log_level);
+    }
+    defer ai.log.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var config_files: std.ArrayList([]const u8) = .empty;
+    var server_name: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--mcp-configs")) {
+            i += 1;
+            if (i >= args.len) return exitWithMessage(io, "--mcp-configs requires a value\n", 2);
+            const paths = franky.coding.mcp.splitCsv(arena, args[i]) catch
+                return exitWithMessage(io, "failed to split --mcp-configs\n", 2);
+            for (paths) |p| try config_files.append(arena, p);
+        } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            return writeOut(io, mcp_oauth_login_usage);
+        } else if (a.len > 0 and a[0] == '-') {
+            return exitFmtErr(allocator, io, "unknown flag: {s}\n", .{a}, 2);
+        } else {
+            if (server_name != null)
+                return exitWithMessage(io, "only one server name may be given\n", 2);
+            server_name = a;
+        }
+    }
+
+    const name = server_name orelse
+        return exitWithMessage(io, "missing server name; see --help\n", 2);
+    if (config_files.items.len == 0)
+        return exitWithMessage(io, "no config files; pass --mcp-configs\n", 2);
+
+    const servers = franky.coding.mcp.config.parseConfigs(arena, config_files.items, environ_map, io) catch |err|
+        return exitFmtErr(allocator, io, "failed to parse MCP configs: {s}\n", .{@errorName(err)}, 2);
+
+    var target: ?franky.coding.mcp.ServerConfig = null;
+    for (servers) |s| {
+        if (std.mem.eql(u8, s.name, name)) {
+            target = s;
+            break;
+        }
+    }
+    const server = target orelse
+        return exitFmtErr(allocator, io, "server '{s}' not found in the given config files\n", .{name}, 2);
+    if (server.oauth == null)
+        return exitFmtErr(allocator, io, "server '{s}' has no \"oauth\" block\n", .{name}, 2);
+
+    const cache_dir = franky.coding.mcp.oauth.resolveCacheDir(arena, environ_map) catch null;
+
+    var io_mut = io;
+    const outcome = franky.coding.mcp.oauth.authorize(arena, io, &server, environ_map, cache_dir, .{
+        .on_authorization_url = mcpOauthLoginSink,
+        .userdata = &io_mut,
+        .interactive = true,
+    }) catch |err|
+        return exitFmtErr(allocator, io, "authorization failed for '{s}': {s}\n", .{ name, @errorName(err) }, 1);
+
+    const msg = try std.fmt.allocPrint(allocator, "franky: cached OAuth grant for MCP server '{s}' (action: {s})\n", .{ name, @tagName(outcome.cache_action) });
+    defer allocator.free(msg);
+    return writeOut(io, msg);
+}
+
+fn mcpOauthLoginSink(
+    userdata: ?*anyopaque,
+    server_name: []const u8,
+    url: []const u8,
+    timeout_seconds: u32,
+) void {
+    const io_ptr: *std.Io = @ptrCast(@alignCast(userdata.?));
+    const io = io_ptr.*;
+    var buf: [256]u8 = undefined;
+    var w = std.Io.File.stderr().writer(io, &buf);
+    w.interface.print("franky: authorize MCP server '{s}' (expires in {d}s):\n{s}\n", .{ server_name, timeout_seconds, url }) catch return;
+    w.interface.flush() catch return;
 }
 
 const update_usage =

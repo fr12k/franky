@@ -2291,6 +2291,30 @@ function highlightCodeBlocks(container) {
             startStatusLineTimer();
         });
 
+        // MCP OAuth consent prompt — render a clickable banner; the
+        // user consents in a new tab and the loopback receiver
+        // completes the flow. Dismissed automatically when any
+        // subsequent event for the same server arrives (the consent
+        // finished or timed out server-side).
+        listen('oauth_authorization', (data) => {
+            noteEvent();
+            if (!data || !data.url) return;
+            const banner = document.createElement('div');
+            banner.className = 'message message-system oauth-banner';
+            const link = document.createElement('a');
+            link.href = data.url;
+            link.target = '_blank';
+            link.rel = 'noopener';
+            link.textContent = 'Authorize MCP server \u2039' + (data.server_name || '?') + '\u203a';
+            const note = document.createElement('span');
+            note.className = 'oauth-note';
+            note.textContent = ' (expires in ' + (data.expires_in_s || '?') + 's)';
+            banner.appendChild(link);
+            banner.appendChild(note);
+            conversation.appendChild(banner);
+            scrollToBottom(true);
+        });
+
         listen('ping', () => { noteEvent(); });
 
         listen('replay_gap', async (data) => {

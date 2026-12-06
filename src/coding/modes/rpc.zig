@@ -456,6 +456,10 @@ fn initSession(
     // subagent ctx's parent_tools includes mcp__ tools.
     const tools_before_finalize = try config_mod.discoverMcpTools(
         ra, io, cfg, session.environ_map, session.tools, &session.mcp_client,
+        .{ .authorize = .{
+            .on_authorization_url = mcpOAuthAuthorizationSink,
+            .userdata = session,
+        } },
     );
     session.tools = tools_before_finalize;
 
@@ -534,6 +538,45 @@ fn subagentProgressForward(
     const notif = std.fmt.allocPrint(
         allocator,
         "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{s}}}",
+        .{payload},
+    ) catch return;
+    defer allocator.free(notif);
+
+    writeFrameToStdout(io, std.Io.File.stdout(), notif) catch {};
+}
+
+// ─── MCP OAuth consent sink ──────────────────────────────────────
+//
+// Emits a `mcp/oauthAuthorization` server→client notification so a
+// driving client can render the authorization link however it wants.
+fn mcpOAuthAuthorizationSink(
+    userdata: ?*anyopaque,
+    server_name: []const u8,
+    url: []const u8,
+    timeout_seconds: u32,
+) void {
+    const session: *Session = @ptrCast(@alignCast(userdata.?));
+    const allocator = session.allocator;
+    const io = session.io;
+
+    const owned_name = allocator.dupe(u8, server_name) catch return;
+    const owned_url = allocator.dupe(u8, url) catch {
+        allocator.free(owned_name);
+        return;
+    };
+    const ev: at.AgentEvent = .{ .oauth_authorization = .{
+        .server_name = owned_name,
+        .url = owned_url,
+        .expires_in_s = timeout_seconds,
+    } };
+    defer ev.deinit(allocator);
+
+    const payload = agent.wire.encodeEventJson(allocator, ev) catch return;
+    defer allocator.free(payload);
+
+    const notif = std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"mcp/oauthAuthorization\",\"params\":{s}}}",
         .{payload},
     ) catch return;
     defer allocator.free(notif);

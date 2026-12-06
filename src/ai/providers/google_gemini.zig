@@ -120,12 +120,10 @@ pub fn buildRequestJson(
 /// shared `schema_sanitize` module so all providers benefit from
 /// the same key list.
 const schema_sanitize = @import("../schema_sanitize.zig");
-const gemini_unsupported_schema_keys = schema_sanitize.unsupported_schema_keys;
 
 /// Delegates to the shared `schema_sanitize.appendSanitizedSchema`.
 /// Kept as a local alias so call-sites stay concise.
 const appendSanitizedSchema = schema_sanitize.appendSanitizedSchema;
-const sanitizeValue = schema_sanitize.sanitizeValue;
 
 fn appendContent(
     buf: *std.ArrayList(u8),

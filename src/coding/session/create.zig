@@ -25,7 +25,6 @@ const std = @import("std");
 const franky = @import("../../root.zig");
 const ai = franky.ai;
 const agent = franky.agent;
-const at = agent.types;
 const compression_mod = franky.coding.compression;
 const cli_mod = franky.coding.cli;
 const session_mod = @import("mod.zig");

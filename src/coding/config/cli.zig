@@ -785,6 +785,7 @@ pub const usage_text: []const u8 =
     \\USAGE:
     \\  franky [FLAGS] [--] PROMPT...
     \\  franky update [--check] [--force] [--repo owner/name]
+    \\  franky mcp-oauth-login --mcp-configs FILES <server>
     \\
     \\FLAGS:
     \\  --provider NAME              Provider (faux, anthropic, openai, gateway, google-gemini) [default: faux]
@@ -872,6 +873,9 @@ pub const usage_text: []const u8 =
     \\                               all servers are discovered at startup and added
     \\                               to the tool set as `mcp__server__tool`. Env vars
     \\                               in header values are substituted: ${VAR}.
+    \\                               A server may carry an "oauth" block for OAuth 2.1
+    \\                               (PKCE); see the README OAuth section. Warm the
+    \\                               token cache headlessly with `franky mcp-oauth-login`.
     \\  --mcp-code-mode              Expose MCP tools via Python SDK stubs in
     \\                               .franky/mcp_sdk/ + a sandboxed code_exec tool
     \\                               instead of raw mcp__* schemas. Keeps large
@@ -897,6 +901,8 @@ pub const usage_text: []const u8 =
     \\  ANTHROPIC_AUTH_TOKEN         Bearer-token fallback (proxies/gateways)
     \\  CLAUDE_CODE_OAUTH_TOKEN      Long-lived OAuth token from `claude setup-token`
     \\  FRANKY_HOME                  Session dir root (default: ~/.franky)
+    \\  FRANKY_MCP_TOKEN_DIR         MCP OAuth token cache dir (default:
+    \\                               $FRANKY_HOME/mcp-oauth or ~/.franky/mcp-oauth)
     \\  FRANKY_LOG                   Log level: error|warn|info|debug|trace
     \\  FRANKY_LOG_FILE              Override --log-file
     \\  FRANKY_DEBUG                 1/true → debug level (shortcut for --log-level debug)
