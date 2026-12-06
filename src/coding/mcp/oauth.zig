@@ -671,6 +671,7 @@ pub fn authorize(
     });
 
     // 6. Consent.
+    std.debug.print("[authorize] calling sink, url len={d}\n", .{auth_url.len});
     if (opts.on_authorization_url) |sink| {
         sink(opts.userdata, server.name, auth_url, oauth.callback_timeout_seconds);
     } else {
@@ -907,35 +908,132 @@ const LoopbackReceiver = struct {
         self.server.deinit(io);
     }
 
-    /// Poll-accept until the callback arrives or the timeout
-    /// elapses. Validates `state` with a constant-time compare and
-    /// responds to the browser with a tiny HTML page.
+    const Callback = struct { code: []const u8 };
+
+    /// Shared state between the accept loop and the per-connection
+    /// handler threads. Each accepted connection is handled on its
+    /// own thread (a straggler that never finishes its request can
+    /// never block the accept loop); the first successful callback
+    /// publishes its code under `mutex`. Publication is polled (not
+    /// Condition-signalled) — the threaded Io backend's Condition is
+    /// futex-based and cross-thread wake ordering is unreliable here.
+    const CallbackWait = struct {
+        mutex: std.Io.Mutex = .init,
+        code: ?[]const u8 = null,
+        consent_err: ?OAuthError = null,
+        /// Set by awaitCallback before it returns; detached threads
+        /// (watchdog, accept loop) stop touching `wait` once done —
+        /// the accept loop then exits, the watchdog skips publishing.
+        done: bool = false,
+    };
+
+    /// Accept connections until the callback arrives or
+    /// `timeout_seconds` elapses. The accept loop itself never
+    /// blocks on a connection — handlers run on detached threads and
+    /// publish into `CallbackWait`; a watchdog thread wakes the
+    /// deadline wait by connecting a dummy at the deadline (same
+    /// pattern the proxy tests use). Validates `state` with a
+    /// constant-time compare and responds to the browser with a
+    /// tiny HTML page.
     fn awaitCallback(
         self: *LoopbackReceiver,
         io: std.Io,
         expected_state: []const u8,
         timeout_seconds: u32,
-    ) !struct { code: []const u8 } {
-        const deadline = std.Io.Clock.real.now(io).toSeconds() + @as(i64, timeout_seconds);
-        while (std.Io.Clock.real.now(io).toSeconds() < deadline) {
-            // `accept` is blocking; retry on transient errors and
-            // check the deadline between attempts. There is no
-            // accept-with-timeout in std.Io 0.17, so we rely on the
-            // consent request itself to unblock us (the common case)
-            // and the deadline check after every accept result.
-            var stream = self.server.accept(io) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => continue,
-            };
-            defer stream.close(io);
-            if (self.handleConnection(io, &stream, expected_state)) |code| {
-                return .{ .code = code };
-            } else |err| switch (err) {
-                error.OAuthDenied, error.OAuthStateMismatch, error.OAuthMissingCode => return err,
-                else => continue, // malformed request — keep waiting
+    ) OAuthError!Callback {
+        // Arena-allocated so the detached watchdog and the
+        // per-connection handler threads may safely touch it after an
+        // early success return (they check `done` and stop).
+        const wait = try self.arena.create(CallbackWait);
+        wait.* = .{};
+
+        // Watchdog — detached: publishes the timeout at the deadline
+        // and connects a dummy to wake the blocked accept below. Not
+        // joined (on success it would sleep the full timeout; it
+        // checks `done` before publishing).
+        if (std.Thread.spawn(.{}, deadlineWake, .{ io, wait, self.server.socket.address.getPort(), timeout_seconds })) |t| {
+            t.detach();
+        } else |_| {}
+
+        // Accept loop on THIS thread. `std.posix.poll` on the listen
+        // fd with a 50 ms timeout (checking the published result
+        // between polls) — the threaded-Io blocking accept is
+        // unreliable under this many concurrent listener threads, so
+        // we poll the raw fd and only call `accept` when readable.
+        // Each accepted connection is handled on its own detached
+        // thread so a straggler can never block the loop.
+        const listen_fd = self.server.socket.handle;
+        while (true) {
+            wait.mutex.lockUncancelable(io);
+            const code: ?[]const u8 = wait.code;
+            const consent_err: ?OAuthError = wait.consent_err;
+            wait.mutex.unlock(io);
+            if (code != null or consent_err != null) {
+                wait.mutex.lockUncancelable(io);
+                wait.done = true;
+                wait.mutex.unlock(io);
+                if (code) |c| return .{ .code = c };
+                return consent_err orelse error.OAuthConsentTimeout;
             }
+
+            var pfd = [_]std.posix.pollfd{.{ .fd = listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.posix.poll(&pfd, 50) catch continue;
+            if (ready == 0) continue; // poll timeout — re-check published
+            if (pfd[0].revents & std.posix.POLL.IN == 0) continue;
+
+            var stream = self.server.accept(io) catch continue;
+            const handler = std.Thread.spawn(.{}, handleOne, .{ self, io, stream, expected_state, wait }) catch {
+                stream.close(io);
+                continue;
+            };
+            handler.detach();
         }
-        return error.OAuthConsentTimeout;
+    }
+
+    fn handleOne(
+        self: *LoopbackReceiver,
+        io: std.Io,
+        stream: std.Io.net.Stream,
+        expected_state: []const u8,
+        wait: *CallbackWait,
+    ) void {
+        var s = stream;
+        defer s.close(io);
+        const code = self.handleConnection(io, &s, expected_state) catch |err| {
+            switch (err) {
+                error.OAuthDenied, error.OAuthStateMismatch, error.OAuthMissingCode => {
+                    wait.mutex.lockUncancelable(io);
+                    if (wait.code == null and wait.consent_err == null) {
+                        wait.consent_err = @errorCast(err);
+                    }
+                    wait.mutex.unlock(io);
+                },
+                else => {}, // malformed request — ignore
+            }
+            return;
+        };
+        wait.mutex.lockUncancelable(io);
+        if (wait.code == null and wait.consent_err == null) {
+            wait.code = code;
+        }
+        wait.mutex.unlock(io);
+    }
+
+    /// Sleep until the deadline, then signal the wait as timed out
+    /// and connect a dummy to wake the blocked accept loop.
+    fn deadlineWake(io: std.Io, wait: *CallbackWait, port: u16, timeout_seconds: u32) void {
+        io.sleep(std.Io.Duration.fromSeconds(timeout_seconds), .real) catch {};
+        wait.mutex.lockUncancelable(io);
+        const already = wait.done or wait.code != null or wait.consent_err != null;
+        if (!already) {
+            wait.consent_err = error.OAuthConsentTimeout;
+        }
+        wait.mutex.unlock(io);
+        var addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch return;
+        if (addr.connect(io, .{ .mode = .stream })) |s| {
+            var stream = s;
+            stream.close(io);
+        } else |_| {}
     }
 
     fn handleConnection(
@@ -943,18 +1041,29 @@ const LoopbackReceiver = struct {
         io: std.Io,
         stream: *std.Io.net.Stream,
         expected_state: []const u8,
-    ) ![]const u8 {
-        var read_buf: [4096]u8 = undefined;
-        var r = stream.reader(io, &read_buf);
+    ) (OAuthError || error{ ReadFailed, MalformedRequest })![]const u8 {
+        var rbuf: [4096]u8 = undefined;
+        var r = stream.reader(io, &rbuf);
         var req: std.ArrayList(u8) = .empty;
         defer req.deinit(self.arena);
-        // Read until end of headers (\r\n\r\n) or buffer cap.
+        // Read until end of headers (\r\n\r\n), EOF, or buffer cap.
+        // Byte-at-a-time readSliceAll — the same pattern the proxy
+        // tests use; the threaded-Io reader surfaces FIN reliably
+        // here (bulk readVec spins on a graceful close).
+        var prev3: u8 = 0;
+        var prev2: u8 = 0;
+        var prev1: u8 = 0;
         while (req.items.len < 16384) {
-            var vecs: [1][]u8 = .{&read_buf};
-            const n = r.interface.readVec(&vecs) catch return error.ReadFailed;
-            if (n == 0) break;
-            try req.appendSlice(self.arena, read_buf[0..n]);
-            if (std.mem.indexOf(u8, req.items, "\r\n\r\n") != null) break;
+            var b: [1]u8 = undefined;
+            r.interface.readSliceAll(&b) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return error.ReadFailed,
+            };
+            try req.append(self.arena, b[0]);
+            if (prev3 == '\r' and prev2 == '\n' and prev1 == '\r' and b[0] == '\n') break;
+            prev3 = prev2;
+            prev2 = prev1;
+            prev1 = b[0];
         }
         // Parse "GET <target> HTTP/1.1".
         const line_end = std.mem.indexOf(u8, req.items, "\r\n") orelse return error.MalformedRequest;
@@ -1310,4 +1419,410 @@ test "PKCE: challenge is S256 of verifier, base64url-no-pad" {
     const zeros: [32]u8 = @splat(0);
     const v = try base64UrlNoPad(arena, &zeros);
     try testing.expectEqual(@as(usize, 43), v.len);
+}
+
+// ─── end-to-end test against a stub authorization server ────────
+
+/// Drain one HTTP request (headers + content-length body) without
+/// closing the stream. Returns once the full request has been read
+/// (or after a short idle cap — the client keeps the connection
+/// open, so there is no EOF to wait for; header parsing stops at
+/// \r\n\r\n and the body at content-length, so this always
+/// terminates as long as bytes arrive).
+fn drainRequest(io: std.Io, stream: *std.Io.net.Stream) void {
+    std.debug.print("[drain] start\n", .{});
+    defer std.debug.print("[drain] done\n", .{});
+    var rbuf: [4096]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    var header_done = false;
+    var content_len: usize = 0;
+    var total: usize = 0;
+    var line_buf: [1024]u8 = undefined;
+    var line_len: usize = 0;
+    while (!header_done) {
+        var b: [1]u8 = undefined;
+        reader.interface.readSliceAll(&b) catch return;
+        total += 1;
+        if (b[0] == '\n') {
+            const line = std.mem.trimEnd(u8, line_buf[0..line_len], "\r");
+            if (line.len == 0) {
+                header_done = true;
+            } else if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                const val = std.mem.trim(u8, line["content-length:".len..], " \t");
+                content_len = std.fmt.parseInt(usize, val, 10) catch 0;
+            }
+            line_len = 0;
+        } else if (line_len < line_buf.len) {
+            line_buf[line_len] = b[0];
+            line_len += 1;
+        }
+        if (total > 65536) return;
+    }
+    var rem = content_len;
+    var idle: usize = 0;
+    while (rem > 0 and idle < 3) {
+        var sink: [256]u8 = undefined;
+        const chunk = @min(rem, sink.len);
+        var vecs: [1][]u8 = .{sink[0..chunk]};
+        const n = reader.interface.readVec(&vecs) catch return;
+        if (n == 0) {
+            idle += 1;
+            continue;
+        }
+        idle = 0;
+        rem -= n;
+    }
+}
+
+/// Read one HTTP request (headers + content-length body) and write
+/// a JSON response. Shared by the stub-AS tests.
+fn stubServeOne(io: std.Io, stream: *std.Io.net.Stream, body: []const u8) void {
+    stubServeOneForProbe(io, stream, 200, body);
+}
+
+/// Like stubServeOne with an explicit status code. `pub` so probes
+/// outside the test build can reuse it.
+pub fn stubServeOneForProbe(io: std.Io, stream: *std.Io.net.Stream, status: u16, body: []const u8) void {
+    defer stream.close(io);
+    drainRequest(io, stream);
+    var wbuf: [1024]u8 = undefined;
+    var writer = stream.writer(io, &wbuf);
+    writer.interface.print(
+        "HTTP/1.1 {d} \r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ status, body.len, body },
+    ) catch return;
+    writer.interface.flush() catch return;
+}
+
+test "authorize: full consent round-trip against stub AS" {
+    var threaded = @import("../../test_helpers.zig").threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var arena_inst = std.heap.ArenaAllocator.init(gpa);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    // ── Stub AS: discovery metadata → dynamic registration → token
+    // exchange. Three sequential requests. ─────────────────────────
+    const loopback = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var as_addr = loopback;
+    var as_srv = try std.Io.net.IpAddress.listen(&as_addr, io, .{
+        .kernel_backlog = 8,
+        .reuse_address = true,
+    });
+    defer as_srv.deinit(io);
+    const as_port = as_srv.socket.address.getPort();
+
+    const StubAs = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        port: u16,
+
+        fn run(self: *@This()) void {
+            // 1. RFC 9728 protected-resource metadata — the stub
+            //    does not serve it (404), discovery falls back to the
+            //    resource origin as issuer.
+            var s0 = self.srv.accept(self.io) catch return;
+            stubServeOneForProbe(self.io, &s0, 404, "{}");
+
+            // 2. RFC 8414 authorization-server metadata.
+            var s1 = self.srv.accept(self.io) catch return;
+            const meta = std.fmt.allocPrint(
+                testing.allocator,
+                "{{\"issuer\":\"http://127.0.0.1:{d}\",\"authorization_endpoint\":\"http://127.0.0.1:{d}/authorize\",\"token_endpoint\":\"http://127.0.0.1:{d}/token\",\"registration_endpoint\":\"http://127.0.0.1:{d}/register\",\"code_challenge_methods_supported\":[\"S256\"],\"scopes_supported\":[\"read\",\"offline_access\"]}}",
+                .{ self.port, self.port, self.port, self.port },
+            ) catch return;
+            defer testing.allocator.free(meta);
+            stubServeOne(self.io, &s1, meta);
+
+            // 3. RFC 7591 dynamic client registration.
+            var s2 = self.srv.accept(self.io) catch return;
+            stubServeOne(self.io, &s2, "{\"client_id\":\"stub-client-id\"}");
+
+            // 4. Token exchange.
+            var s3 = self.srv.accept(self.io) catch return;
+            stubServeOne(self.io, &s3, "{\"access_token\":\"stub-access-token\",\"refresh_token\":\"stub-refresh-token\",\"expires_in\":3600,\"scope\":\"read offline_access\"}");
+        }
+    };
+
+    var stub = StubAs{ .srv = &as_srv, .io = io, .port = as_port };
+    const stub_thread = try std.Thread.spawn(.{}, StubAs.run, .{&stub});
+    defer {
+        var wake = loopback;
+        wake.setPort(as_port);
+        if (wake.connect(io, .{ .mode = .stream })) |w| {
+            var stream = w;
+            stream.close(io);
+        } else |_| {}
+        stub_thread.join();
+    }
+
+    // ── Consent driver: waits for the authorization URL, extracts
+    // state + redirect_uri, and issues the synthetic callback. ─────
+    const Driver = struct {
+        io: std.Io,
+        url_ready: std.Io.Mutex = .init,
+        auth_url: ?[]const u8 = null,
+        allocator: std.mem.Allocator,
+
+        fn sink(userdata: ?*anyopaque, server_name: []const u8, url: []const u8, timeout_seconds: u32) void {
+            _ = server_name;
+            _ = timeout_seconds;
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            const copy = self.allocator.dupe(u8, url) catch null;
+            self.url_ready.lockUncancelable(self.io);
+            self.auth_url = copy;
+            self.url_ready.unlock(self.io);
+        }
+
+        fn run(self: *@This()) void {
+            std.debug.print("[driver] started\n", .{});
+            // Poll for the authorization URL (avoids cross-thread
+            // Condition futex quirks on the threaded Io backend).
+            var url: ?[]const u8 = null;
+            var waited_ms: u64 = 0;
+            while (url == null and waited_ms < 30_000) {
+                self.url_ready.lockUncancelable(self.io);
+                url = self.auth_url;
+                self.url_ready.unlock(self.io);
+                if (url == null) {
+                    self.io.sleep(std.Io.Duration.fromMilliseconds(5), .real) catch {};
+                    waited_ms += 5;
+                }
+            }
+            std.debug.print("[driver] got url={}\n", .{url != null});
+            const u = url orelse return;
+
+            // Parse redirect_uri + state out of the query string.
+            const q_start = std.mem.indexOfScalar(u8, u, '?') orelse return;
+            var redirect_uri: ?[]const u8 = null;
+            var state: ?[]const u8 = null;
+            var it = std.mem.splitScalar(u8, u[q_start + 1 ..], '&');
+            while (it.next()) |pair| {
+                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+                if (std.mem.eql(u8, pair[0..eq], "redirect_uri")) {
+                    redirect_uri = percentDecode(self.allocator, pair[eq + 1 ..]) catch null;
+                } else if (std.mem.eql(u8, pair[0..eq], "state")) {
+                    state = pair[eq + 1 ..];
+                }
+            }
+            const ru = redirect_uri orelse return;
+            defer self.allocator.free(ru);
+            const st = state orelse return;
+
+            // Issue the synthetic callback over loopback TCP. Raw
+            // std.os.linux syscalls (not the threaded-Io client) so
+            // this never competes with the in-test listener/handler
+            // threads for worker-pool slots — the threaded backend
+            // would otherwise deadlock when every worker is parked
+            // in a blocking accept/sleep.
+            const port_start = std.mem.indexOf(u8, ru, "127.0.0.1:") orelse return;
+            const port_end = std.mem.indexOfScalarPos(u8, ru, port_start + 10, '/') orelse return;
+            const cb_port = std.fmt.parseInt(u16, ru[port_start + 10 .. port_end], 10) catch return;
+            rawCallback(cb_port, st);
+        }
+
+        fn rawCallback(port: u16, state: []const u8) void {
+            const linux = std.os.linux;
+            const fd_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+            const fd: i32 = @intCast(fd_rc);
+            if (fd < 0) return;
+            defer _ = linux.close(fd);
+            var addr: linux.sockaddr.in = .{
+                .family = linux.AF.INET,
+                .port = std.mem.nativeToBig(u16, port),
+                .addr = std.mem.nativeToBig(u32, 0x7f000001), // 127.0.0.1
+                .zero = @splat(0),
+            };
+            if (linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in)) != 0) return;
+            var req_buf: [512]u8 = undefined;
+            const req = std.fmt.bufPrint(&req_buf, "GET /callback?code=stub-auth-code&state={s} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", .{state}) catch return;
+            _ = linux.write(fd, req.ptr, req.len);
+            var drain_buf: [256]u8 = undefined;
+            _ = linux.read(fd, &drain_buf, drain_buf.len);
+        }
+    };
+
+    var driver = Driver{ .io = io, .allocator = gpa };
+    defer if (driver.auth_url) |u| gpa.free(u);
+    const driver_thread = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+    defer driver_thread.join();
+
+    // ── Server config pointing at the stub AS as the MCP server. ──
+    const server: config_mod.ServerConfig = .{
+        .name = "stub-mcp",
+        .transport = .http,
+        .url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/mcp", .{as_port}),
+        .headers = &.{},
+        .oauth = .{}, // empty object → dynamic registration
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cache_dir = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const outcome = try authorize(arena, io, &server, null, cache_dir, .{
+        .on_authorization_url = Driver.sink,
+        .userdata = &driver,
+    });
+
+    try testing.expectEqual(CacheAction.stored, outcome.cache_action);
+    try testing.expectEqualStrings("stub-access-token", outcome.grant.access_token);
+    try testing.expectEqualStrings("stub-refresh-token", outcome.grant.refresh_token.?);
+    try testing.expectEqualStrings("stub-client-id", outcome.grant.client_id);
+    try testing.expect(outcome.authorization_url != null);
+
+    // Grant was persisted 0600 — a second authorize call reuses the
+    // cache without any network.
+    const again = try authorize(arena, io, &server, null, cache_dir, .{});
+    try testing.expectEqual(CacheAction.reused, again.cache_action);
+    try testing.expectEqualStrings("stub-access-token", again.grant.access_token);
+}
+
+test "authorize: expired cache refreshes via token endpoint" {
+    var threaded = @import("../../test_helpers.zig").threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var arena_inst = std.heap.ArenaAllocator.init(gpa);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    const loopback = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var as_addr = loopback;
+    var as_srv = try std.Io.net.IpAddress.listen(&as_addr, io, .{
+        .kernel_backlog = 8,
+        .reuse_address = true,
+    });
+    defer as_srv.deinit(io);
+    const as_port = as_srv.socket.address.getPort();
+
+    const StubRefresh = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+
+        fn run(self: *@This()) void {
+            var s1 = self.srv.accept(self.io) catch return;
+            stubServeOne(self.io, &s1, "{\"access_token\":\"fresh-access\",\"refresh_token\":\"fresh-refresh\",\"expires_in\":3600}");
+        }
+    };
+    var stub = StubRefresh{ .srv = &as_srv, .io = io };
+    const stub_thread = try std.Thread.spawn(.{}, StubRefresh.run, .{&stub});
+    defer {
+        var wake = loopback;
+        wake.setPort(as_port);
+        if (wake.connect(io, .{ .mode = .stream })) |w| {
+            var stream = w;
+            stream.close(io);
+        } else |_| {}
+        stub_thread.join();
+    }
+
+    // Seed an expired grant.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cache_dir = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    const expired: Grant = .{
+        .access_token = "stale-access",
+        .refresh_token = "stale-refresh",
+        .expires_at = now - 3600,
+        .client_id = "stub-client",
+        .token_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/token", .{as_port}),
+    };
+    try saveGrant(arena, io, cache_dir, "stub-mcp", &expired, null);
+
+    const server: config_mod.ServerConfig = .{
+        .name = "stub-mcp",
+        .transport = .http,
+        .url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/mcp", .{as_port}),
+        .headers = &.{},
+        .oauth = .{},
+    };
+
+    const outcome = try authorize(arena, io, &server, null, cache_dir, .{});
+    try testing.expectEqual(CacheAction.refreshed, outcome.cache_action);
+    try testing.expectEqualStrings("fresh-access", outcome.grant.access_token);
+    try testing.expectEqualStrings("fresh-refresh", outcome.grant.refresh_token.?);
+
+    // The refreshed grant was persisted.
+    const reloaded = (try loadGrant(arena, io, cache_dir, "stub-mcp")).?;
+    try testing.expectEqualStrings("fresh-access", reloaded.access_token);
+}
+
+test "authorize: invalid_grant drops cache and falls through to consent" {
+    var threaded = @import("../../test_helpers.zig").threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var arena_inst = std.heap.ArenaAllocator.init(gpa);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    // Stub that responds to the refresh with invalid_grant.
+    const loopback = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var as_addr = loopback;
+    var as_srv = try std.Io.net.IpAddress.listen(&as_addr, io, .{
+        .kernel_backlog = 8,
+        .reuse_address = true,
+    });
+    defer as_srv.deinit(io);
+    const as_port = as_srv.socket.address.getPort();
+
+    const StubInvalid = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+
+        fn run(self: *@This()) void {
+            var s1 = self.srv.accept(self.io) catch return;
+            defer s1.close(self.io);
+            drainRequest(self.io, &s1);
+            var wbuf: [512]u8 = undefined;
+            var w = s1.writer(self.io, &wbuf);
+            w.interface.writeAll("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 51\r\nConnection: close\r\n\r\n{\"error\":\"invalid_grant\",\"error_description\":\"dead\"}") catch return;
+            w.interface.flush() catch return;
+        }
+    };
+    var stub = StubInvalid{ .srv = &as_srv, .io = io };
+    const stub_thread = try std.Thread.spawn(.{}, StubInvalid.run, .{&stub});
+    defer {
+        var wake = loopback;
+        wake.setPort(as_port);
+        if (wake.connect(io, .{ .mode = .stream })) |w| {
+            var stream = w;
+            stream.close(io);
+        } else |_| {}
+        stub_thread.join();
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cache_dir = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    const expired: Grant = .{
+        .access_token = "stale-access",
+        .refresh_token = "dead-refresh",
+        .expires_at = now - 3600,
+        .client_id = "stub-client",
+        .token_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/token", .{as_port}),
+    };
+    try saveGrant(arena, io, cache_dir, "stub-mcp", &expired, null);
+
+    const server: config_mod.ServerConfig = .{
+        .name = "stub-mcp",
+        .transport = .http,
+        .url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/mcp", .{as_port}),
+        .headers = &.{},
+        .oauth = .{ .callback_timeout_seconds = 1 },
+    };
+
+    // Consent will time out (no driver) — but the point is: the
+    // cache was dropped after invalid_grant, and we fell through to
+    // the consent path (OAuthConsentTimeout), not a refresh error.
+    try testing.expectError(error.OAuthConsentTimeout, authorize(arena, io, &server, null, cache_dir, .{}));
+    try testing.expect((try loadGrant(arena, io, cache_dir, "stub-mcp")) == null);
 }

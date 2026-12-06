@@ -34,9 +34,16 @@ pub fn loadAndDiscover(
     client_out: *McpClient,
 ) ![]agent.types.AgentTool {
     const servers = try config.parseConfigs(arena, config_paths, environ_map, io);
-    return client.discoverTools(arena, io, servers, environ_map, cancel, client_out);
+    return client.discoverTools(arena, io, servers, environ_map, cancel, client_out, .{});
 }
 
 const std = @import("std");
 const ai = @import("../../ai/mod.zig");
 const agent = @import("../../agent/mod.zig");
+
+test {
+    _ = config;
+    _ = client;
+    _ = oauth;
+    _ = json;
+}
