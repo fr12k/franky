@@ -28,8 +28,6 @@ const http_mod = @import("../http.zig");
 const log = @import("../log.zig");
 const gemini = @import("google_gemini.zig");
 
-const Channel = channel_mod.Channel(stream_mod.StreamEvent);
-
 pub const default_region: []const u8 = "us-central1";
 
 /// Wire format is identical to Gemini's public API — re-export for
