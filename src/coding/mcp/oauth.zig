@@ -671,7 +671,6 @@ pub fn authorize(
     });
 
     // 6. Consent.
-    std.debug.print("[authorize] calling sink, url len={d}\n", .{auth_url.len});
     if (opts.on_authorization_url) |sink| {
         sink(opts.userdata, server.name, auth_url, oauth.callback_timeout_seconds);
     } else {
@@ -1430,8 +1429,6 @@ test "PKCE: challenge is S256 of verifier, base64url-no-pad" {
 /// \r\n\r\n and the body at content-length, so this always
 /// terminates as long as bytes arrive).
 fn drainRequest(io: std.Io, stream: *std.Io.net.Stream) void {
-    std.debug.print("[drain] start\n", .{});
-    defer std.debug.print("[drain] done\n", .{});
     var rbuf: [4096]u8 = undefined;
     var reader = stream.reader(io, &rbuf);
     var header_done = false;
@@ -1472,6 +1469,73 @@ fn drainRequest(io: std.Io, stream: *std.Io.net.Stream) void {
         idle = 0;
         rem -= n;
     }
+}
+
+/// Drain one request like `drainRequest` and return the request-line
+/// path as a null-terminated slice (e.g. "/token"), or null if the
+/// request is malformed. Lets a stub serve several connections and
+/// route on the path. The returned slice borrows a static buffer, so
+/// it is overwritten by the next call — fine for sequential stubs.
+fn requestPath(io: std.Io, stream: *std.Io.net.Stream) ?[:0]const u8 {
+    var rbuf: [4096]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    const S = struct {
+        var path_buf: [512:0]u8 = undefined;
+    };
+    var path_len: usize = 0;
+    var line_len: usize = 0;
+    var content_len: usize = 0;
+    var line_buf: [1024]u8 = undefined;
+    var state: enum { method, path, rest } = .method;
+    var header_done = false;
+    var total: usize = 0;
+    while (!header_done) {
+        var b: [1]u8 = undefined;
+        reader.interface.readSliceAll(&b) catch return null;
+        total += 1;
+        if (state == .method and b[0] == ' ') {
+            state = .path;
+            continue;
+        } else if (state == .path) {
+            if (b[0] == ' ') {
+                state = .rest;
+            } else if (path_len < S.path_buf.len) {
+                S.path_buf[path_len] = b[0];
+                path_len += 1;
+            }
+        }
+        if (b[0] == '\n') {
+            const line = std.mem.trimEnd(u8, line_buf[0..line_len], "\r");
+            if (line.len == 0) {
+                header_done = true;
+            } else if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                const val = std.mem.trim(u8, line["content-length:".len..], " \t");
+                content_len = std.fmt.parseInt(usize, val, 10) catch 0;
+            }
+            line_len = 0;
+        } else if (line_len < line_buf.len) {
+            line_buf[line_len] = b[0];
+            line_len += 1;
+        }
+        if (total > 65536) return null;
+    }
+    var rem = content_len;
+    var idle: usize = 0;
+    while (rem > 0 and idle < 3) {
+        var sink: [256]u8 = undefined;
+        const chunk = @min(rem, sink.len);
+        var vecs: [1][]u8 = .{sink[0..chunk]};
+        const n = reader.interface.readVec(&vecs) catch return null;
+        if (n == 0) {
+            idle += 1;
+            continue;
+        }
+        idle = 0;
+        rem -= n;
+    }
+    if (path_len == 0) return null;
+    S.path_buf[path_len] = 0;
+    return S.path_buf[0..path_len :0];
 }
 
 /// Read one HTTP request (headers + content-length body) and write
@@ -1578,7 +1642,6 @@ test "authorize: full consent round-trip against stub AS" {
         }
 
         fn run(self: *@This()) void {
-            std.debug.print("[driver] started\n", .{});
             // Poll for the authorization URL (avoids cross-thread
             // Condition futex quirks on the threaded Io backend).
             var url: ?[]const u8 = null;
@@ -1592,7 +1655,6 @@ test "authorize: full consent round-trip against stub AS" {
                     waited_ms += 5;
                 }
             }
-            std.debug.print("[driver] got url={}\n", .{url != null});
             const u = url orelse return;
 
             // Parse redirect_uri + state out of the query string.
@@ -1777,14 +1839,39 @@ test "authorize: invalid_grant drops cache and falls through to consent" {
         srv: *std.Io.net.Server,
         io: std.Io,
 
+        // Serve the whole authorize() sequence against the stub:
+        //   1. POST /token (the refresh)        → 400 invalid_grant
+        //   2. GET  PRM metadata                → 404 (fallback)
+        //   3. GET  AS metadata                 → 404 (fallback)
+        //   4. POST /register (dynamic client)  → 200 client_id
+        // Then consent times out (no driver). Each connection gets a
+        // full request drain + response + close, mirroring
+        // stubServeOneForProbe. Keep looping: stopping after /token
+        // leaves the discovery connects unaccepted, which hangs the
+        // client in recvmsg.
         fn run(self: *@This()) void {
-            var s1 = self.srv.accept(self.io) catch return;
-            defer s1.close(self.io);
-            drainRequest(self.io, &s1);
-            var wbuf: [512]u8 = undefined;
-            var w = s1.writer(self.io, &wbuf);
-            w.interface.writeAll("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 51\r\nConnection: close\r\n\r\n{\"error\":\"invalid_grant\",\"error_description\":\"dead\"}") catch return;
-            w.interface.flush() catch return;
+            var served: usize = 0;
+            while (served < 8) : (served += 1) {
+                var s = self.srv.accept(self.io) catch return;
+                const path = requestPath(self.io, &s) orelse {
+                    s.close(self.io);
+                    return;
+                };
+                var wbuf: [1024]u8 = undefined;
+                var w = s.writer(self.io, &wbuf);
+                var status: u16 = 404;
+                var body: []const u8 = "{}";
+                if (std.mem.eql(u8, path, "/token")) {
+                    status = 400;
+                    body = "{\"error\":\"invalid_grant\",\"error_description\":\"dead\"}";
+                } else if (std.mem.eql(u8, path, "/register")) {
+                    status = 200;
+                    body = "{\"client_id\":\"stub-client-id\"}";
+                }
+                w.interface.print("HTTP/1.1 {d} \r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body }) catch return;
+                w.interface.flush() catch return;
+                s.close(self.io);
+            }
         }
     };
     var stub = StubInvalid{ .srv = &as_srv, .io = io };
