@@ -1874,6 +1874,7 @@ test "authorize: invalid_grant drops cache and falls through to consent" {
             }
         }
     };
+    // `var` (not const): the spawned thread takes a mutable pointer.
     var stub = StubInvalid{ .srv = &as_srv, .io = io };
     const stub_thread = try std.Thread.spawn(.{}, StubInvalid.run, .{&stub});
     defer {
