@@ -31,7 +31,7 @@ const std = @import("std");
 const config_mod = @import("config.zig");
 const ai = @import("../../ai/mod.zig");
 const http_mod = ai.http;
-const utils = @import("../../ai/utils.zig");
+const jm = @import("../../ai/json_meta.zig");
 
 const log = ai.log;
 
@@ -71,6 +71,23 @@ pub const Grant = struct {
     token_url: []const u8,
     /// Authorization-server issuer (avoids re-discovery).
     issuer: ?[]const u8 = null,
+
+    /// Wire keys match the Zig field names 1:1 — no overrides needed,
+    /// but the empty declaration anchors the comptime typo check.
+    pub const json_meta = .{};
+
+    pub fn jsonStringify(self: Grant, jw: anytype) !void {
+        try jm.stringifyWithMeta(self, jw);
+    }
+
+    pub fn jsonParseFromValue(
+        allocator: std.mem.Allocator,
+        source: std.json.Value,
+        options: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!Grant {
+        _ = options;
+        return jm.parseWithMeta(Grant, allocator, source);
+    }
 
     pub fn dupe(self: *const Grant, arena: std.mem.Allocator) !Grant {
         var out = self.*;
@@ -181,68 +198,21 @@ pub fn loadGrant(
 }
 
 /// Parse a `Grant` from its JSON serialization. All strings are
-/// duped into `arena`.
+/// duped into `arena`. Field-level shape mismatches are tolerated
+/// (defaults kept); a non-object document or a missing required field
+/// is a hard error.
 pub fn parseGrant(arena: std.mem.Allocator, data: []const u8) !Grant {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch
+    return std.json.parseFromSliceLeaky(Grant, arena, data, .{}) catch
         return error.MalformedGrant;
-    if (parsed != .object) return error.MalformedGrant;
-    const o = parsed.object;
-
-    const access_token = jsonStr(o, "access_token") orelse return error.MalformedGrant;
-    const client_id = jsonStr(o, "client_id") orelse return error.MalformedGrant;
-    const token_url = jsonStr(o, "token_url") orelse return error.MalformedGrant;
-
-    var scopes: []const []const u8 = &.{};
-    if (o.get("scopes")) |sv| if (sv == .array) {
-        var list: std.ArrayList([]const u8) = .empty;
-        for (sv.array.items) |item| {
-            if (item == .string) try list.append(arena, item.string);
-        }
-        scopes = try list.toOwnedSlice(arena);
-    };
-
-    return .{
-        .access_token = access_token,
-        .refresh_token = jsonStr(o, "refresh_token"),
-        .expires_at = jsonIntOpt(o, "expires_at"),
-        .scopes = scopes,
-        .client_id = client_id,
-        .client_secret = jsonStr(o, "client_secret"),
-        .token_url = token_url,
-        .issuer = jsonStr(o, "issuer"),
-    };
 }
 
-/// Serialize a `Grant` to JSON (appended to `buf`).
+/// Serialize a `Grant` to JSON (appended to `buf`). Null optional
+/// fields are omitted.
 pub fn renderGrant(buf: *std.ArrayList(u8), arena: std.mem.Allocator, grant: *const Grant) !void {
-    try buf.appendSlice(arena, "{\"access_token\":");
-    try utils.appendJsonStr(buf, arena, grant.access_token);
-    if (grant.refresh_token) |r| {
-        try buf.appendSlice(arena, ",\"refresh_token\":");
-        try utils.appendJsonStr(buf, arena, r);
-    }
-    if (grant.expires_at) |e| {
-        const s = try std.fmt.allocPrint(arena, ",\"expires_at\":{d}", .{e});
-        try buf.appendSlice(arena, s);
-    }
-    try buf.appendSlice(arena, ",\"scopes\":[");
-    for (grant.scopes, 0..) |scope, i| {
-        if (i > 0) try buf.append(arena, ',');
-        try utils.appendJsonStr(buf, arena, scope);
-    }
-    try buf.appendSlice(arena, "],\"client_id\":");
-    try utils.appendJsonStr(buf, arena, grant.client_id);
-    if (grant.client_secret) |s| {
-        try buf.appendSlice(arena, ",\"client_secret\":");
-        try utils.appendJsonStr(buf, arena, s);
-    }
-    try buf.appendSlice(arena, ",\"token_url\":");
-    try utils.appendJsonStr(buf, arena, grant.token_url);
-    if (grant.issuer) |iss| {
-        try buf.appendSlice(arena, ",\"issuer\":");
-        try utils.appendJsonStr(buf, arena, iss);
-    }
-    try buf.append(arena, '}');
+    const s = try std.json.Stringify.valueAlloc(arena, grant.*, .{
+        .emit_null_optional_fields = false,
+    });
+    try buf.appendSlice(arena, s);
 }
 
 /// Atomically write `grant` to the cache file for `server_name`:
@@ -312,20 +282,6 @@ pub fn dropGrant(io: std.Io, arena: std.mem.Allocator, cache_dir: []const u8, se
     std.Io.Dir.cwd().deleteFile(io, path) catch {};
 }
 
-fn jsonStr(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const v = o.get(key) orelse return null;
-    return if (v == .string) v.string else null;
-}
-
-fn jsonIntOpt(o: std.json.ObjectMap, key: []const u8) ?i64 {
-    const v = o.get(key) orelse return null;
-    return switch (v) {
-        .integer => |i| i,
-        .float => |f| @intFromFloat(f),
-        else => null,
-    };
-}
-
 // ─── 2. Discovery ───────────────────────────────────────────────
 
 /// Authorization-server endpoints resolved for a server.
@@ -338,10 +294,47 @@ pub const Discovery = struct {
     s256_supported: bool = true,
 
     pub fn supportsScope(self: *const Discovery, scope: []const u8) bool {
-        for (self.scopes_supported) |s| {
-            if (std.mem.eql(u8, s, scope)) return true;
-        }
-        return false;
+        return containsString(self.scopes_supported, scope);
+    }
+};
+
+fn containsString(haystack: []const []const u8, needle: []const u8) bool {
+    for (haystack) |s| {
+        if (std.mem.eql(u8, s, needle)) return true;
+    }
+    return false;
+}
+
+/// RFC 9728 protected-resource metadata (only the fields we use).
+const ProtectedResourceMetadata = struct {
+    authorization_servers: []const []const u8 = &.{},
+
+    pub fn jsonParseFromValue(
+        allocator: std.mem.Allocator,
+        source: std.json.Value,
+        options: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!ProtectedResourceMetadata {
+        _ = options;
+        return jm.parseWithMeta(ProtectedResourceMetadata, allocator, source);
+    }
+};
+
+/// RFC 8414 authorization-server metadata (only the fields we use).
+const AsMetadata = struct {
+    authorization_endpoint: ?[]const u8 = null,
+    token_endpoint: ?[]const u8 = null,
+    registration_endpoint: ?[]const u8 = null,
+    issuer: ?[]const u8 = null,
+    scopes_supported: []const []const u8 = &.{},
+    code_challenge_methods_supported: []const []const u8 = &.{},
+
+    pub fn jsonParseFromValue(
+        allocator: std.mem.Allocator,
+        source: std.json.Value,
+        options: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!AsMetadata {
+        _ = options;
+        return jm.parseWithMeta(AsMetadata, allocator, source);
     }
 };
 
@@ -359,50 +352,39 @@ pub fn discover(
     // RFC 9728: protected-resource metadata → authorization_servers[].
     var issuer: ?[]const u8 = null;
     const prm_url = try std.fmt.allocPrint(arena, "{s}/.well-known/oauth-protected-resource", .{origin});
-    if (getJson(arena, io, prm_url, environ_map)) |prm| {
-        if (prm.get("authorization_servers")) |as_v| if (as_v == .array) {
-            if (as_v.array.items.len > 0 and as_v.array.items[0] == .string) {
-                issuer = as_v.array.items[0].string;
-            }
-        };
+    if (fetchJson(arena, io, .GET, prm_url, null, environ_map)) |res| {
+        if (res.status >= 200 and res.status < 300) {
+            if (parseJsonBody(ProtectedResourceMetadata, arena, res.body)) |prm| {
+                if (prm.authorization_servers.len > 0) issuer = prm.authorization_servers[0];
+            } else |_| {}
+        }
     } else |_| {}
 
     // RFC 8414: authorization-server metadata.
     const as_base = issuer orelse origin;
     const as_origin = try originOf(arena, as_base);
     const asm_url = try std.fmt.allocPrint(arena, "{s}/.well-known/oauth-authorization-server", .{as_origin});
-    if (getJson(arena, io, asm_url, environ_map)) |meta| {
-        const authz = jsonStr(meta, "authorization_endpoint");
-        const token = jsonStr(meta, "token_endpoint");
-        if (authz != null and token != null) {
-            // S256 must be advertised when the server lists methods;
-            // servers that omit the field are assumed to support it.
-            var s256 = true;
-            if (meta.get("code_challenge_methods_supported")) |cc_v| if (cc_v == .array) {
-                s256 = false;
-                for (cc_v.array.items) |m| {
-                    if (m == .string and std.mem.eql(u8, m.string, "S256")) s256 = true;
+    if (fetchJson(arena, io, .GET, asm_url, null, environ_map)) |res| {
+        if (res.status >= 200 and res.status < 300) {
+            if (parseJsonBody(AsMetadata, arena, res.body)) |meta| {
+                if (meta.authorization_endpoint != null and meta.token_endpoint != null) {
+                    // S256 must be advertised when the server lists
+                    // methods; servers that omit the field are assumed
+                    // to support it.
+                    const methods = meta.code_challenge_methods_supported;
+                    if (methods.len > 0 and !containsString(methods, "S256")) {
+                        log.log(.warn, "mcp-oauth", "discover", "authorization server does not support PKCE S256", .{});
+                        return error.OAuthPkceUnsupported;
+                    }
+                    return .{
+                        .authorization_endpoint = meta.authorization_endpoint.?,
+                        .token_endpoint = meta.token_endpoint.?,
+                        .registration_endpoint = meta.registration_endpoint,
+                        .issuer = if (meta.issuer) |i| i else as_base,
+                        .scopes_supported = meta.scopes_supported,
+                    };
                 }
-            };
-            if (!s256) {
-                log.log(.warn, "mcp-oauth", "discover", "authorization server does not support PKCE S256", .{});
-                return error.OAuthPkceUnsupported;
-            }
-            var scopes: []const []const u8 = &.{};
-            if (meta.get("scopes_supported")) |sv| if (sv == .array) {
-                var list: std.ArrayList([]const u8) = .empty;
-                for (sv.array.items) |item| {
-                    if (item == .string) try list.append(arena, item.string);
-                }
-                scopes = try list.toOwnedSlice(arena);
-            };
-            return .{
-                .authorization_endpoint = authz.?,
-                .token_endpoint = token.?,
-                .registration_endpoint = jsonStr(meta, "registration_endpoint"),
-                .issuer = if (jsonStr(meta, "issuer")) |i| i else as_base,
-                .scopes_supported = scopes,
-            };
+            } else |_| {}
         }
     } else |_| {}
 
@@ -424,14 +406,21 @@ fn originOf(arena: std.mem.Allocator, url: []const u8) ![]const u8 {
     return try std.fmt.allocPrint(arena, "{s}://{s}", .{ url[0..scheme_end], rest[0..path_start] });
 }
 
-/// GET `url` and parse the response body as a JSON object. Short
-/// timeouts, no auth headers.
-fn getJson(
+/// Shared JSON-over-HTTP plumbing for discovery, registration, and
+/// token POSTs: proxy env setup, accept/content-type headers, and
+/// response collection. On success returns the raw response body
+/// (allocated on `arena`) and the status code; callers apply their
+/// own status policy and typed JSON parsing.
+const HttpJsonResult = struct { status: u16, body: []const u8 };
+
+fn fetchJson(
     arena: std.mem.Allocator,
     io: std.Io,
+    method: std.http.Method,
     url: []const u8,
+    payload: ?[]const u8,
     environ_map: ?*const std.process.Environ.Map,
-) !std.json.ObjectMap {
+) !HttpJsonResult {
     var client = http_mod.Client{ .allocator = arena, .io = io };
     var proxy_arena: ?std.heap.ArenaAllocator = null;
     defer {
@@ -445,31 +434,58 @@ fn getJson(
     var bw = std.Io.Writer.Allocating.init(arena);
     defer bw.deinit();
 
-    const headers = [_]std.http.Header{.{ .name = "accept", .value = "application/json" }};
+    const content_type: []const u8 = if (method == .GET)
+        "application/json"
+    else if (payload != null and std.mem.startsWith(u8, payload.?, "{"))
+        "application/json"
+    else
+        "application/x-www-form-urlencoded";
+    const headers = [_]std.http.Header{
+        .{ .name = "content-type", .value = content_type },
+        .{ .name = "accept", .value = "application/json" },
+    };
     const result = client.fetch(.{
         .location = .{ .url = url },
-        .method = .GET,
+        .method = method,
+        .payload = payload,
         .extra_headers = &headers,
         .response_writer = &bw.writer,
     }) catch |err| {
-        log.log(.debug, "mcp-oauth", "discover", "GET {s} failed: {s}", .{ url, @errorName(err) });
+        log.log(.debug, "mcp-oauth", "http", "{s} {s} failed: {s}", .{ @tagName(method), url, @errorName(err) });
         return err;
     };
-    const status: u16 = @intFromEnum(result.status);
-    if (status < 200 or status >= 300) return error.HttpErrorStatus;
+    // Dupe before `bw.deinit()` — `written()` aliases the writer's
+    // internal buffer, which deinit frees.
+    return .{ .status = @intFromEnum(result.status), .body = try arena.dupe(u8, bw.written()) };
+}
 
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, bw.written(), .{});
-    if (parsed != .object) return error.MalformedJson;
-    return parsed.object;
+/// Parse `body` as a JSON object into `T` via its
+/// `jsonParseFromValue` hook (json_meta-backed). Shape errors map to
+/// `error.MalformedJson`.
+fn parseJsonBody(comptime T: type, arena: std.mem.Allocator, body: []const u8) !T {
+    return std.json.parseFromSliceLeaky(T, arena, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.MalformedJson,
+    };
 }
 
 // ─── HTTP form POST helper ──────────────────────────────────────
 
+/// RFC 6749 §5.1 token endpoint response (only the fields we use).
 const TokenResponse = struct {
     access_token: []const u8,
     refresh_token: ?[]const u8 = null,
     expires_in: ?i64 = null,
     scope: ?[]const u8 = null,
+
+    pub fn jsonParseFromValue(
+        allocator: std.mem.Allocator,
+        source: std.json.Value,
+        options: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!TokenResponse {
+        _ = options;
+        return jm.parseWithMeta(TokenResponse, allocator, source);
+    }
 };
 
 const FormPostError = error{ HttpError, InvalidGrant, MalformedResponse } || std.mem.Allocator.Error;
@@ -484,50 +500,18 @@ fn postForm(
     environ_map: ?*const std.process.Environ.Map,
     body: []const u8,
 ) FormPostError!TokenResponse {
-    var client = http_mod.Client{ .allocator = arena, .io = io };
-    var proxy_arena: ?std.heap.ArenaAllocator = null;
-    defer {
-        client.deinit();
-        if (proxy_arena) |*a| a.deinit();
-    }
-    if (environ_map) |em| {
-        proxy_arena = http_mod.setupClientFromEnv(&client, arena, em) catch null;
-    }
-
-    var bw = std.Io.Writer.Allocating.init(arena);
-    defer bw.deinit();
-
-    const headers = [_]std.http.Header{
-        .{ .name = "content-type", .value = "application/x-www-form-urlencoded" },
-        .{ .name = "accept", .value = "application/json" },
-    };
-    const result = client.fetch(.{
-        .location = .{ .url = url },
-        .method = .POST,
-        .payload = body,
-        .extra_headers = &headers,
-        .response_writer = &bw.writer,
-    }) catch return error.HttpError;
-
-    const status: u16 = @intFromEnum(result.status);
-    if (status >= 400) {
+    const res = fetchJson(arena, io, .POST, url, body, environ_map) catch
+        return error.HttpError;
+    if (res.status >= 400) {
         // RFC 6749 §5.2 — detect invalid_grant so the caller can
         // drop the cache and fall through to consent.
-        if (std.mem.indexOf(u8, bw.written(), "invalid_grant") != null)
+        if (std.mem.indexOf(u8, res.body, "invalid_grant") != null)
             return error.InvalidGrant;
         return error.HttpError;
     }
-
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, bw.written(), .{}) catch
-        return error.MalformedResponse;
-    if (parsed != .object) return error.MalformedResponse;
-    const o = parsed.object;
-    const access_token = jsonStr(o, "access_token") orelse return error.MalformedResponse;
-    return .{
-        .access_token = access_token,
-        .refresh_token = jsonStr(o, "refresh_token"),
-        .expires_in = jsonIntOpt(o, "expires_in"),
-        .scope = jsonStr(o, "scope"),
+    return parseJsonBody(TokenResponse, arena, res.body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.MalformedResponse,
     };
 }
 
@@ -754,10 +738,20 @@ pub fn tryRefresh(
     return out;
 }
 
-/// RFC 7591 dynamic client registration.
+/// RFC 7591 dynamic client registration response (only the fields
+/// we use).
 const Registration = struct {
     client_id: []const u8,
     client_secret: ?[]const u8 = null,
+
+    pub fn jsonParseFromValue(
+        allocator: std.mem.Allocator,
+        source: std.json.Value,
+        options: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!Registration {
+        _ = options;
+        return jm.parseWithMeta(Registration, allocator, source);
+    }
 };
 
 fn registerClient(
@@ -767,43 +761,21 @@ fn registerClient(
     redirect_uri: []const u8,
     environ_map: ?*const std.process.Environ.Map,
 ) !Registration {
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(arena);
-    try body.appendSlice(arena, "{\"client_name\":\"franky\",\"redirect_uris\":[");
-    try utils.appendJsonStr(&body, arena, redirect_uri);
-    try body.appendSlice(arena, "],\"grant_types\":[\"authorization_code\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}");
+    const body = try std.json.Stringify.valueAlloc(arena, .{
+        .client_name = "franky",
+        .redirect_uris = @as([]const []const u8, &.{redirect_uri}),
+        .grant_types = @as([]const []const u8, &.{"authorization_code"}),
+        .response_types = @as([]const []const u8, &.{"code"}),
+        .token_endpoint_auth_method = "none",
+    }, .{});
 
-    var client = http_mod.Client{ .allocator = arena, .io = io };
-    var proxy_arena: ?std.heap.ArenaAllocator = null;
-    defer {
-        client.deinit();
-        if (proxy_arena) |*a| a.deinit();
-    }
-    if (environ_map) |em| {
-        proxy_arena = http_mod.setupClientFromEnv(&client, arena, em) catch null;
-    }
-
-    var bw = std.Io.Writer.Allocating.init(arena);
-    defer bw.deinit();
-    const headers = [_]std.http.Header{
-        .{ .name = "content-type", .value = "application/json" },
-        .{ .name = "accept", .value = "application/json" },
+    const res = fetchJson(arena, io, .POST, registration_endpoint, body, environ_map) catch
+        return error.HttpError;
+    if (res.status < 200 or res.status >= 300) return error.HttpError;
+    return parseJsonBody(Registration, arena, res.body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.MalformedResponse,
     };
-    const result = client.fetch(.{
-        .location = .{ .url = registration_endpoint },
-        .method = .POST,
-        .payload = body.items,
-        .extra_headers = &headers,
-        .response_writer = &bw.writer,
-    }) catch return error.HttpError;
-    const status: u16 = @intFromEnum(result.status);
-    if (status < 200 or status >= 300) return error.HttpError;
-
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, bw.written(), .{}) catch
-        return error.MalformedResponse;
-    if (parsed != .object) return error.MalformedResponse;
-    const client_id = jsonStr(parsed.object, "client_id") orelse return error.MalformedResponse;
-    return .{ .client_id = client_id, .client_secret = jsonStr(parsed.object, "client_secret") };
 }
 
 const AuthUrlParams = struct {
