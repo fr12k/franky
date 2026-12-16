@@ -82,6 +82,7 @@ pub fn run(
     var cfg = cli_mod.parse(allocator, argv) catch |e| switch (e) {
         error.MissingValue => return exitWithMessage(io, "missing value for flag; see --help\n", 2),
         error.UnknownMode => return exitWithMessage(io, "unknown --mode value; use print, rpc, or proxy\n", 2),
+        error.InvalidToolSearch => return exitWithMessage(io, "invalid --tool-search value; use on or off\n", 2),
         error.UnknownThinkingLevel => return exitWithMessage(io, "unknown --thinking value; use off|minimal|low|medium|high|xhigh\n", 2),
         else => |err| return err,
     };
@@ -351,8 +352,13 @@ fn runPrint(
     } else if (cfg.memory_enabled) {
         cfg.memory_enabled = false;
     }
-    const system_prompt = try buildSystemPromptIo(allocator, io, environ, environ_map, cfg, memory_context, resolved.mcp_code_mode_active);
-    defer allocator.free(system_prompt);
+    const base_prompt = try buildSystemPromptIo(allocator, io, environ, environ_map, cfg, memory_context, resolved.mcp_code_mode_active);
+    defer allocator.free(base_prompt);
+    const system_prompt = if (resolved.active_tool_set != null)
+        try tools_mod.tool_search.appendDeferredNames(allocator, base_prompt, resolved.tools)
+    else
+        base_prompt;
+    defer if (resolved.active_tool_set != null) allocator.free(system_prompt);
 
     const model: ai.types.Model = .{
         .id = resolved.model_id,
@@ -400,6 +406,7 @@ fn runPrint(
         .model = model,
         .system_prompt = system_prompt,
         .tools = resolved.tools,
+        .active_tool_set = resolved.active_tool_set,
         .registry = &resolved.registry,
         .cancel = &cancel,
         .guardrails = resolved.guardrail_state,

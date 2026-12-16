@@ -78,14 +78,14 @@ pub const Resolution = enum {
     }
 };
 
-/// Default per-tool policy. read-family tools auto-allow because
-/// §R already canonicalizes paths inside the workspace; write,
-/// edit, and bash gate-ask.
+/// Default per-tool policy. Read-family tools and deferred-tool discovery
+/// auto-allow; write, edit, bash, and MCP execution still gate-ask.
 pub fn defaultPolicy(tool_name: []const u8) Decision {
     if (std.mem.eql(u8, tool_name, "read")) return .auto_allow;
     if (std.mem.eql(u8, tool_name, "ls")) return .auto_allow;
     if (std.mem.eql(u8, tool_name, "find")) return .auto_allow;
     if (std.mem.eql(u8, tool_name, "grep")) return .auto_allow;
+    if (std.mem.eql(u8, tool_name, "tool_search")) return .auto_allow;
     if (std.mem.eql(u8, tool_name, "write")) return .ask;
     if (std.mem.eql(u8, tool_name, "edit")) return .ask;
     if (std.mem.eql(u8, tool_name, "bash")) return .ask;
@@ -1116,6 +1116,7 @@ test "defaultPolicy: read-family auto, write/edit/bash ask" {
     try testing.expectEqual(Decision.auto_allow, defaultPolicy("ls"));
     try testing.expectEqual(Decision.auto_allow, defaultPolicy("find"));
     try testing.expectEqual(Decision.auto_allow, defaultPolicy("grep"));
+    try testing.expectEqual(Decision.auto_allow, defaultPolicy("tool_search"));
     try testing.expectEqual(Decision.ask, defaultPolicy("write"));
     try testing.expectEqual(Decision.ask, defaultPolicy("edit"));
     try testing.expectEqual(Decision.ask, defaultPolicy("bash"));
@@ -1123,6 +1124,18 @@ test "defaultPolicy: read-family auto, write/edit/bash ask" {
     try testing.expectEqual(Decision.ask, defaultPolicy("not_a_real_tool"));
     // MCP-proxied tools default to ask.
     try testing.expectEqual(Decision.ask, defaultPolicy("mcp__atlassian__search"));
+}
+
+test "Store.check: tool search defaults to allow but respects explicit policy" {
+    var s = Store.init(testing.allocator);
+    defer s.deinit();
+
+    try testing.expectEqual(Decision.auto_allow, s.check("tool_search", "{}"));
+    try testing.expectEqual(Decision.ask, s.check("mcp__server__tool", "{}"));
+    try s.addAskList("tool_search");
+    try testing.expectEqual(Decision.ask, s.check("tool_search", "{}"));
+    try s.addDenyList("tool_search");
+    try testing.expectEqual(Decision.auto_deny, s.check("tool_search", "{}"));
 }
 
 test "Store.check: MCP wildcard patterns" {

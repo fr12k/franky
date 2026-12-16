@@ -21,6 +21,7 @@ pub const tools = struct {
     pub const memory_list = @import("tools/memory_list.zig");
     pub const a2ui_render = @import("tools/a2ui_render.zig");
     pub const code_exec = @import("tools/code_exec.zig");
+    pub const tool_search = @import("tools/tool_search.zig");
 };
 
 pub const a2ui = @import("a2ui.zig");

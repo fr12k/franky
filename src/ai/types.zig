@@ -595,6 +595,11 @@ pub const Tool = struct {
     /// can be round-tripped through JSON without a schema AST.
     parameters_json: []const u8,
     strict: bool = false,
+    /// v3.x — deferred tool loading. When true the tool is not advertised
+    /// until loaded via tool_search.
+    defer_loading: bool = false,
+    /// v3.x — search hint for the tool_search ranking.
+    search_hint: []const u8 = "",
 
     pub fn deinit(self: Tool, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
