@@ -280,6 +280,7 @@ pub fn run(
         server_closed = true;
         // Broadcast a `close` SSE frame so browsers stop reconnecting.
         session.broadcastEvent(allocator, "event: close\ndata: {}\n\n");
+        session.checkpointOnShutdown();
         // Spawn the new binary and exit. Never returns on success.
         restart_mod.spawnAndExit(io) catch {
             // spawn failed (OOM?), log and continue so the old
@@ -464,6 +465,9 @@ pub const Session = struct {
     session_id: []u8,
     parent_dir: ?[]u8,
     created_at_ms: i64,
+    /// Incremental writer shared by slash handlers and the agent worker.
+    /// Access is serialized by `run_mutex` (or worker transcript exclusivity).
+    persist_writer: ?session_mod.IncrementalSave = null,
 
     /// v1.27.3 — bash-tool session state. Carries the on-disk
     /// session directory so over-50KB bash captures spill to
@@ -571,6 +575,16 @@ pub const Session = struct {
 
     events_mutex: std.Io.Mutex = .init,
 
+    fn checkpointOnShutdown(self: *Session) void {
+        // A restart must not wait for tools or interactive permissions.
+        // The running prompt saves completed turns independently.
+        if (!self.run_mutex.tryLock()) return;
+        defer self.run_mutex.unlock(self.io);
+        // Don't create a persisted session just by tearing down an idle
+        // server that never attempted a save.
+        if (self.persist_writer != null) persistSession(self, .checkpoint);
+    }
+
     pub fn deinit(self: *Session) void {
         // Join any in-flight /retry worker before freeing the
         // session: the worker holds `*Session` and dereferences it
@@ -582,6 +596,8 @@ pub const Session = struct {
             t.join();
             self.pending_retry_worker = null;
         }
+        self.checkpointOnShutdown();
+        if (self.persist_writer) |*writer| writer.deinit();
         self.transcript.deinit();
         self.allocator.free(self.system_prompt);
         if (self.active_tool_set) |active| active.deinit();
@@ -1353,10 +1369,11 @@ fn helpHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!void 
 
 fn clearHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!void {
     const px = proxySlashCtx(ctx);
+    if (px.session.persist_writer) |*writer| writer.invalidate();
     // Wipe the transcript in place; preserve session_id.
     for (px.session.transcript.messages.items) |*m| m.deinit(px.session.allocator);
     px.session.transcript.messages.clearRetainingCapacity();
-    persistSession(px.session);
+    persistSession(px.session, .messages);
     px.side_effect = .clear_transcript;
     try ctx.output.appendSlice(ctx.allocator, "Transcript cleared.");
 }
@@ -1551,7 +1568,8 @@ fn retryHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!void
     // Drop everything *after* the last user message — keep the
     // user message itself so the loop can re-run on the same input.
     truncateTranscriptFrom(&px.session.transcript, px.session.allocator, last_idx + 1);
-    persistSession(px.session);
+    if (px.session.persist_writer) |*writer| writer.invalidate();
+    persistSession(px.session, .messages);
 
     // Spawn a detached worker that takes run_mutex and runs the
     // agent loop. The dispatcher currently holds run_mutex; the
@@ -1601,7 +1619,8 @@ fn editHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!void 
     // Drop the user message AND everything after it — the user
     // is going to retype/edit and resubmit.
     truncateTranscriptFrom(&px.session.transcript, px.session.allocator, last_idx);
-    persistSession(px.session);
+    if (px.session.persist_writer) |*writer| writer.invalidate();
+    persistSession(px.session, .messages);
 
     // Surface the captured text in `data.text` so the browser
     // can prefill the input. Use the JSON-escape helper to be
@@ -1757,12 +1776,13 @@ fn compactHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!vo
         return;
     }
 
+    if (session.persist_writer) |*writer| writer.invalidate();
     // Persist the trimmed transcript so a reload doesn't lose
     // the compaction. `turn_restarted` is the closest matching
     // side-effect: it tells the UI to clear + rehydrate from
     // the server's projection, which now includes the
     // compaction_summary message.
-    persistSession(session);
+    persistSession(session, .messages);
     px.side_effect = .turn_restarted;
 
     var msg: std.ArrayList(u8) = .empty;
@@ -1864,7 +1884,7 @@ fn reviewHandler(ctx: *slash_mod.Ctx, args: []const []const u8) slash_mod.Error!
         .content = content,
         .timestamp = ai.stream.nowMillis(),
     });
-    persistSession(session);
+    persistSession(session, .messages);
 
     const ReviewArgs = struct { session: *Session };
     const reviewWorker = struct {
@@ -1955,25 +1975,36 @@ fn mintUlid(allocator: std.mem.Allocator) ![]u8 {
 /// logged and swallowed so a transient I/O error doesn't kill the
 /// listener. Caller holds `run_mutex` so transcript can't mutate
 /// during the write.
-fn persistSession(session: *Session) void {
-    const parent = session.parent_dir orelse return;
-    const title = computeTitle(&session.transcript);
-    const header = session_mod.SessionHeader{
-        .id = session.session_id,
+fn persistSession(session: *Session, reason: session_mod.IncrementalSave.SaveReason) void {
+    _ = session.parent_dir orelse return;
+    if (session.persist_writer == null) {
+        session.persist_writer = session_mod.IncrementalSave.init(session.allocator, session.io);
+    }
+    const info = session_create.PersistInfo{
+        .parent_dir = session.parent_dir,
+        .session_id = session.session_id,
         .created_at_ms = session.created_at_ms,
-        .updated_at_ms = ai.stream.nowMillis(),
-        .title = title,
-        .provider = session.provider.provider_name,
-        .model = session.provider.model_id,
-        .api = session.provider.api_tag,
+        .provider_name = session.provider.provider_name,
+        .model_id = session.provider.model_id,
+        .api_tag = session.provider.api_tag,
         .thinking_level = session.cfg.thinking.toString(),
+        .active_branch = "main",
     };
-    session_mod.save(session.allocator, session.io, parent, header, &session.transcript, &session.cost_state) catch |err| {
+    session_create.persistLive(&session.persist_writer.?, info, &session.transcript, &session.cost_state, reason) catch |err| {
         ai.log.log(.warn, "proxy", "session_save_failed", "id={s} error={s}", .{
             session.session_id,
             @errorName(err),
         });
     };
+}
+
+/// Called by the agent loop after each turn mutation, on its worker thread.
+/// The parent holds `run_mutex`, but does not inspect the transcript until it
+/// joins the worker, so the worker has exclusive access while persisting.
+fn persistTurnComplete(userdata: ?*anyopaque, transcript: *const agent.loop.Transcript) void {
+    const session: *Session = @ptrCast(@alignCast(userdata orelse return));
+    std.debug.assert(transcript == &session.transcript);
+    persistSession(session, .turn_complete);
 }
 
 /// v1.7.8 — find the most recent user-role message in the
@@ -3323,6 +3354,8 @@ fn runOneTurnInternal(
                 .max_full_tool_results = session.max_full_tool_results,
                 .offload_dir = offload_dir,
                 .cost_state = &session.cost_state,
+                .on_turn_complete = persistTurnComplete,
+                .on_turn_complete_userdata = @ptrCast(session),
                 .stop_requested_fn = proxyStopRequestedFn,
                 .max_turns = print_mode.resolveMaxTurnsFromMap(session.cfg, session.environ_map) orelse @as(u32, 100),
                 .stream_options = .{
@@ -3364,7 +3397,8 @@ fn runOneTurnInternal(
         .ch = &ch,
     };
     const worker = std.Thread.spawn(.{}, workerMain, .{worker_args}) catch return;
-    defer worker.join();
+    var worker_joined = false;
+    defer if (!worker_joined) worker.join();
 
     // v1.7.4 — keepalive thread: broadcasts a synthetic SSE
     // `ping` event every `keepalive_interval_ms` ms while the
@@ -3429,10 +3463,15 @@ fn runOneTurnInternal(
         ev.deinit(allocator);
     }
 
-    // v1.7.0 — auto-persist after each turn. Held under run_mutex
-    // (acquired by caller in `runPrompt`) so transcript can't
-    // mutate during the atomic write.
-    persistSession(session);
+    // The channel closes before the worker necessarily returns. Join before
+    // the final save so the worker's turn-complete persistence cannot race
+    // this read of the transcript or cost state.
+    worker.join();
+    worker_joined = true;
+
+    // Persist final messages and accounting at the prompt boundary.
+    // The caller still holds run_mutex; the worker has finished.
+    persistSession(session, .checkpoint);
 }
 
 // ─── §4.7 + v1.7.4: SSE keepalive ────────────────────────────────
@@ -4426,7 +4465,7 @@ fn respondNewSession(
     session.run_mutex.lockUncancelable(io);
     defer session.run_mutex.unlock(io);
 
-    persistSession(session); // last save before swap
+    persistSession(session, .checkpoint); // last save before swap
     swapToFreshSession(session, null) catch {
         sse_mod.respondStatus(stream, io, 500, "Internal Server Error");
         return;
@@ -4600,22 +4639,24 @@ fn respondActivateSession(
         sse_mod.respondStatus(stream, io, 404, "Not Found");
         return;
     };
-    var loaded = session_mod.load(allocator, io, parent, id) catch {
-        sse_mod.respondStatus(stream, io, 404, "Not Found");
-        return;
-    };
+    if (!std.mem.eql(u8, session.session_id, id)) {
+        var loaded = session_mod.load(allocator, io, parent, id) catch {
+            sse_mod.respondStatus(stream, io, 404, "Not Found");
+            return;
+        };
 
-    // Save current before swapping out.
-    persistSession(session);
+        // Save current before swapping out.
+        persistSession(session, .checkpoint);
 
-    // Swap session state in place.
-    swapToLoadedSession(session, &loaded, id) catch {
-        loaded.deinit(allocator);
-        sse_mod.respondStatus(stream, io, 500, "Internal Server Error");
-        return;
-    };
+        // Swap session state in place.
+        swapToLoadedSession(session, &loaded, id) catch {
+            loaded.deinit(allocator);
+            sse_mod.respondStatus(stream, io, 500, "Internal Server Error");
+            return;
+        };
 
-    broadcastSessionSwitched(session, allocator);
+        broadcastSessionSwitched(session, allocator);
+    }
 
     const resp = std.fmt.allocPrint(
         allocator,
@@ -4770,8 +4811,11 @@ fn updateBashStateForSession(session: *Session) void {
 /// standalone task doesn't inherit the previous task's history, but
 /// nothing is loaded from or saved to disk.
 pub fn switchToTaskSession(session: *Session, key: []const u8) void {
+    // Keep the current workstream in memory so the checkpoint cadence
+    // carries across tasks in the same session.
+    if (std.mem.eql(u8, session.session_id, key)) return;
     // Persist the outgoing session before swapping it out.
-    persistSession(session);
+    persistSession(session, .checkpoint);
 
     // Try to load an existing session for this key. Both the "load
     // failed" and "no parent_dir" (ephemeral) cases fall through to
@@ -5543,7 +5587,8 @@ test "proxy: persistSession round-trips through readSessionHeader" {
 
     var session: Session = undefined;
     try initSessionForTestWithDir(&session, gpa, io, &cfg, &environ_map, base);
-    defer session.deinit();
+    var closed = false;
+    defer if (!closed) session.deinit();
 
     // Append a user message so the saved transcript isn't trivially empty.
     {
@@ -5551,7 +5596,8 @@ test "proxy: persistSession round-trips through readSessionHeader" {
         blocks[0] = .{ .text = .{ .text = try gpa.dupe(u8, "remembered") } };
         try session.transcript.append(.{ .role = .user, .content = blocks, .timestamp = 0 });
     }
-    persistSession(&session);
+    session.cost_state.total_api_duration_ms = 7;
+    persistSession(&session, .turn_complete);
 
     // Re-read the header from disk and confirm fields propagated.
     const sd = try std.fs.path.join(gpa, &.{ base, session.session_id });
@@ -5560,6 +5606,46 @@ test "proxy: persistSession round-trips through readSessionHeader" {
     defer session_mod.freeSessionHeader(gpa, header);
     try testing.expectEqualStrings(session.session_id, header.id);
     try testing.expect(std.mem.indexOf(u8, header.title, "remembered") != null);
+
+    session.deinit();
+    closed = true;
+    var transcript = try session_mod.readTranscript(gpa, io, sd);
+    defer transcript.deinit();
+    try testing.expectEqual(@as(u64, 7), transcript.cost_state.?.total_api_duration_ms);
+}
+
+test "proxy: completed prompt checkpoints costs before teardown and busy shutdown does not wait" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    var cfg = try cli_mod.parse(gpa, &.{"franky"});
+    defer cfg.deinit();
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var session: Session = undefined;
+    try initSessionForTestWithDir(&session, gpa, io, &cfg, &env, base);
+    defer session.deinit();
+
+    {
+        session.run_mutex.lockUncancelable(io);
+        defer session.run_mutex.unlock(io);
+        session.checkpointOnShutdown();
+        session.cost_state.total_lines_added = 7;
+        runOneTurn(&session, gpa, io, "remember this");
+    }
+
+    const dir = try std.fs.path.join(gpa, &.{ base, session.session_id });
+    defer gpa.free(dir);
+    var transcript = try session_mod.readTranscript(gpa, io, dir);
+    defer transcript.deinit();
+    const cost = transcript.cost_state orelse return error.MissingCostState;
+    try testing.expectEqual(@as(u64, 7), cost.total_lines_added);
 }
 
 test "proxy: respondSessionList enumerates persisted sessions" {
@@ -5586,7 +5672,7 @@ test "proxy: respondSessionList enumerates persisted sessions" {
         const blocks = try gpa.alloc(ai.types.ContentBlock, 1);
         blocks[0] = .{ .text = .{ .text = try gpa.dupe(u8, label) } };
         try s.transcript.append(.{ .role = .user, .content = blocks, .timestamp = 0 });
-        persistSession(&s);
+        persistSession(&s, .messages);
         s.deinit();
     }
 

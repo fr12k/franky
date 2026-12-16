@@ -261,7 +261,7 @@ fn execute(
 
     const parsed = try parseQuery(query);
 
-    var loaded_idx: ?u64 = null;
+    var loaded_idx: ?usize = null;
 
     switch (parsed.kind) {
         .exact => return selectTools(allocator, ctx, parsed.terms),

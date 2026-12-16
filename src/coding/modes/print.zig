@@ -402,6 +402,22 @@ fn runPrint(
     // reuse it instead of creating their own.
     resolved.subagent_ctx.http_client = &shared_http_client;
 
+    var persist_ctx: PersistCtx = .{
+        .writer = session_mod.IncrementalSave.init(allocator, io),
+        .info = .{
+            .parent_dir = session_state.parent_dir,
+            .session_id = session_state.session_id,
+            .created_at_ms = session_state.created_at_ms,
+            .provider_name = resolved.provider_name,
+            .model_id = resolved.model_id,
+            .api_tag = resolved.api_tag,
+            .thinking_level = cfg.thinking.toString(),
+            .active_branch = session_state.tree.active,
+        },
+        .cost_state = &session_state.cost_state,
+    };
+    defer persist_ctx.writer.deinit();
+
     var loop_cfg: agent.loop.Config = .{
         .model = model,
         .system_prompt = system_prompt,
@@ -415,6 +431,8 @@ fn runPrint(
         .max_full_tool_results = resolved.max_full_tool_results,
         .offload_dir = offload_dir_path,
         .cost_state = &session_state.cost_state,
+        .on_turn_complete = PersistCtx.onTurnComplete,
+        .on_turn_complete_userdata = &persist_ctx,
         .hook_userdata = @ptrCast(resolved.session_gates),
         .role_denied = permissions_mod.SessionGates.roleDenied,
         .before_tool_call = permissions_mod.SessionGates.beforeToolCall,
@@ -447,7 +465,8 @@ fn runPrint(
         .ch = &ch,
     };
     const worker = try std.Thread.spawn(.{}, workerMain, .{worker_args});
-    defer worker.join();
+    var worker_joined = false;
+    defer if (!worker_joined) worker.join();
 
     // ── Optional orchestrator registration ──────────────────────────
     //
@@ -597,27 +616,42 @@ fn runPrint(
 
     stdout.interface.flush() catch {};
 
-    // ── Persist session ───────────────────────────────────────────
-    if (!cfg.no_session) {
-        session_state.persist(allocator, io, .{
-            .provider_name = resolved.provider_name,
-            .api_tag = resolved.api_tag,
-            .model_id = resolved.model_id,
-            .api_key = resolved.api_key,
-            .auth_token = resolved.auth_token,
-            .base_url = resolved.base_url,
-            .context_window = resolved.context_window,
-            .max_output = resolved.max_output,
-            .capabilities = resolved.capabilities,
-        }, cfg) catch |err| {
-            ai.log.log(.err, "session", "persist_failed", "error={s}", .{@errorName(err)});
-        };
+    // Join before reading the final transcript or reusing the worker's writer.
+    worker.join();
+    worker_joined = true;
+
+    // Capture any partial turn left behind on error, then save branch metadata
+    // without rewriting the active transcript.
+    persist_ctx.persist(&session_state.transcript, .checkpoint);
+    if (session_state.parent_dir != null) {
+        session_state.persistBranches(allocator, io);
     }
 
-    if (saw_error) std.process.exit(1);
+    if (saw_error) {
+        // process.exit bypasses defers.
+        persist_ctx.writer.deinit();
+        std.process.exit(1);
+    }
 }
 
 // ─── agent-loop worker thread ─────────────────────────────────────
+
+const PersistCtx = struct {
+    writer: session_mod.IncrementalSave,
+    info: session_create.PersistInfo,
+    cost_state: *const ai.types.CostState,
+
+    fn onTurnComplete(userdata: ?*anyopaque, transcript: *const agent.loop.Transcript) void {
+        const self: *PersistCtx = @ptrCast(@alignCast(userdata orelse return));
+        self.persist(transcript, .turn_complete);
+    }
+
+    fn persist(self: *PersistCtx, transcript: *const agent.loop.Transcript, reason: session_mod.IncrementalSave.SaveReason) void {
+        session_create.persistLive(&self.writer, self.info, transcript, self.cost_state, reason) catch |err| {
+            ai.log.log(.err, "session", "persist_failed", "error={s}", .{@errorName(err)});
+        };
+    }
+};
 
 const WorkerArgs = struct {
     allocator: std.mem.Allocator,

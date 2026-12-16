@@ -223,6 +223,10 @@ pub const Config = struct {
     /// stop early. When `null`, the loop uses its default
     /// "no tool calls → stop" rule.
     between_turns: ?BetweenTurnsFn = null,
+    /// Called with the current transcript after `runTurn` returns normally,
+    /// before between-turn hooks or nudges can modify it.
+    on_turn_complete: ?*const fn (userdata: ?*anyopaque, transcript: *const Transcript) void = null,
+    on_turn_complete_userdata: ?*anyopaque = null,
     /// vN — optional check function. Called between turns just after
     /// the `between_turns` hook. Return true to exit the loop gracefully
     /// (the current turn's output is preserved in the transcript).
@@ -408,6 +412,7 @@ pub fn agentLoop(
                 pushAgentError(out, io, allocator, agentErrorCode(err), @errorName(err)) catch {};
                 return;
             };
+            if (config.on_turn_complete) |cb| cb(config.on_turn_complete_userdata, transcript);
             if (config.guardrails) |gr| {
                 const gr_wants_turn = gr.betweenTurns(allocator, io, transcript, out) catch |err| blk: {
                     ai.log.log(.warn, "guardrails", "between_turns_error", "err={s}", .{@errorName(err)});
@@ -577,7 +582,9 @@ fn runForcedSummary(
     no_tools_cfg.tools = &.{};
     _ = runTurn(allocator, io, transcript, no_tools_cfg, out, http_client) catch |err| {
         ai.log.log(.warn, "loop", "forced_summary_turn_failed", "err={s}", .{@errorName(err)});
+        return;
     };
+    if (config.on_turn_complete) |cb| cb(config.on_turn_complete_userdata, transcript);
 }
 
 /// v3.3 — returns true when the guardrails report that finish_task
@@ -2466,6 +2473,107 @@ fn dupeMessage(allocator: std.mem.Allocator, m: ai.types.Message) !ai.types.Mess
 // ─── tests ──────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test "on_turn_complete sees the transcript after each tool-loop turn" {
+    const faux = @import("../ai/providers/faux.zig");
+    const Fixture = struct {
+        const Snapshot = struct {
+            message_count: usize,
+            last_role: ai.types.Role,
+        };
+
+        calls: usize = 0,
+        snapshots: [2]Snapshot = undefined,
+
+        fn onTurnComplete(userdata: ?*anyopaque, transcript: *const Transcript) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            const messages = transcript.messages.items;
+            if (self.calls < self.snapshots.len) {
+                self.snapshots[self.calls] = .{
+                    .message_count = messages.len,
+                    .last_role = messages[messages.len - 1].role,
+                };
+            }
+            self.calls += 1;
+        }
+
+        fn stream(ctx: ai.registry.StreamCtx) anyerror!void {
+            const provider: *faux.FauxProvider = @ptrCast(@alignCast(ctx.userdata.?));
+            try provider.runSync(ctx.io, ctx.context, ctx.out);
+        }
+
+        fn execute(
+            _: *const at.AgentTool,
+            allocator: std.mem.Allocator,
+            _: std.Io,
+            _: []const u8,
+            _: []const u8,
+            _: *ai.stream.Cancel,
+            _: at.OnUpdate,
+        ) anyerror!at.ToolResult {
+            const content = try allocator.alloc(ai.types.ContentBlock, 1);
+            errdefer allocator.free(content);
+            content[0] = .{ .text = .{ .text = try allocator.dupe(u8, "tool result") } };
+            return .{ .content = content };
+        }
+    };
+
+    const gpa = testing.allocator;
+    var threaded = @import("../test_helpers.zig").threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var provider = faux.FauxProvider.init(gpa);
+    defer provider.deinit();
+    try provider.push(.{ .events = &.{
+        .{ .tool_call = .{ .id = "call-1", .name = "test_tool", .args_json = "{}" } },
+        .{ .done = .{ .stop_reason = .tool_use } },
+    } });
+    try provider.push(.{ .events = &.{.{ .text = .{ .text = "done" } }} });
+
+    var registry = ai.registry.Registry.init(gpa);
+    defer registry.deinit();
+    try registry.register(.{
+        .api = "faux",
+        .provider = "faux",
+        .stream_fn = Fixture.stream,
+        .userdata = &provider,
+    });
+
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+    {
+        var content = [_]ai.types.ContentBlock{.{ .text = .{ .text = "Use the test tool." } }};
+        var user_message = try dupeMessage(gpa, .{ .role = .user, .content = &content, .timestamp = 0 });
+        errdefer user_message.deinit(gpa);
+        try transcript.append(user_message);
+    }
+
+    var out = try AgentChannel.initWithDrop(gpa, 64, at.AgentEvent.deinit, gpa);
+    defer out.deinit();
+    var cancel: ai.stream.Cancel = .{};
+    var fixture: Fixture = .{};
+    agentLoop(gpa, io, &transcript, .{
+        .model = .{ .id = "faux-1", .provider = "faux", .api = "faux", .context_window = 100 },
+        .registry = &registry,
+        .tools = &.{.{
+            .name = "test_tool",
+            .description = "Returns a test result",
+            .parameters_json = "{\"type\":\"object\"}",
+            .execute = Fixture.execute,
+        }},
+        .cancel = &cancel,
+        .max_turns = 2,
+        .on_turn_complete = Fixture.onTurnComplete,
+        .on_turn_complete_userdata = &fixture,
+    }, &out);
+
+    try testing.expectEqual(@as(usize, 2), fixture.calls);
+    try testing.expectEqual(Fixture.Snapshot{ .message_count = 3, .last_role = .tool_result }, fixture.snapshots[0]);
+    try testing.expectEqual(Fixture.Snapshot{ .message_count = 4, .last_role = .assistant }, fixture.snapshots[1]);
+    try testing.expectEqualStrings("tool result", transcript.messages.items[2].content[0].text.text);
+    try testing.expectEqualStrings("done", transcript.messages.items[3].content[0].text.text);
+}
 
 test "contextHasImage: detects image block across messages" {
     const gpa = testing.allocator;
