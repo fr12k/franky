@@ -195,6 +195,9 @@ pub const Config = struct {
     convert_to_llm: ConvertToLlmFn = defaultConvertToLlm,
     execution_mode: at.ExecutionMode = .sequential,
     cancel: *ai.stream.Cancel,
+    /// v3.x — per-session set of loaded deferred tools. When null, no
+    /// deferred tool is active (used when tool search is off).
+    active_tool_set: ?*at.ActiveToolSet = null,
     /// Default `userdata` for every hook below. Existing v1.x
     /// callers set this once and all hooks share it.
     hook_userdata: ?*anyopaque = null,
@@ -787,7 +790,7 @@ fn runTurn(
 
     // Build context from messages.
     var llm_messages = try config.convert_to_llm(allocator, transcript.messages.items);
-    errdefer {
+    defer {
         for (llm_messages) |*m| m.deinit(allocator);
         allocator.free(llm_messages);
     }
@@ -797,26 +800,34 @@ fn runTurn(
         for (llm_messages) |*m| m.deinit(allocator);
         allocator.free(llm_messages);
         llm_messages = offloaded;
-        // errdefer already captures the new slice.
+        // defer already captures the new slice.
     }
     if (ai.log.enabledForScope(.trace, "message")) {
         for (llm_messages, 0..) |m, i| {
             logMessageTrace("send", i, m);
         }
     }
-    // Clone tools into the Context tools slice.
-    const tools_ctx = try cloneTools(allocator, config.tools);
-    errdefer {
+    // Snapshot the advertised tools once. A search in a tool batch may
+    // activate a tool for the next request, not for another call in this batch.
+    const advertised = try advertisedTools(allocator, io, config.active_tool_set, config.tools);
+    defer allocator.free(advertised);
+    const tools_ctx = try cloneTools(allocator, advertised);
+    const system_prompt = allocator.dupe(u8, config.system_prompt) catch |err| {
         for (tools_ctx) |t| t.deinit(allocator);
         allocator.free(tools_ctx);
-    }
+        return err;
+    };
     const context: ai.types.Context = .{
-        .system_prompt = try allocator.dupe(u8, config.system_prompt),
+        .system_prompt = system_prompt,
         .messages = llm_messages,
         .tools = tools_ctx,
     };
     var ctx_mut = context;
-    defer ctx_mut.deinit(allocator);
+    // The message slice has its own cleanup above.
+    defer {
+        ctx_mut.messages = &.{};
+        ctx_mut.deinit(allocator);
+    }
 
     // v3.x — pre-flight vision capability gate. If the context carries
     // an `.image` block but the resolved model reports
@@ -964,13 +975,17 @@ fn runTurn(
         const sc_cap = stream_ch.capacity;
         if (peak_watermark * 4 >= sc_cap * 3) {
             ai.log.log(
-                .warn, "loop", "stream_channel_high_watermark",
+                .warn,
+                "loop",
+                "stream_channel_high_watermark",
                 "peak={d}/{d} ({d}%) — producer out-paced drain; see docs/limits/stream-channel-capacity.md",
                 .{ peak_watermark, sc_cap, peak_watermark * 100 / sc_cap },
             );
         } else {
             ai.log.log(
-                .debug, "loop", "stream_channel_usage",
+                .debug,
+                "loop",
+                "stream_channel_usage",
                 "peak={d}/{d} ({d}%)",
                 .{ peak_watermark, sc_cap, peak_watermark * 100 / sc_cap },
             );
@@ -1023,7 +1038,7 @@ fn runTurn(
     // and rewrite the message in-place before broadcasting it, so
     // both the UI and the transcript see a normal tool_call event.
     if (config.text_tool_call_fallback) {
-        maybeApplyTextToolCallFallback(allocator, &assistant_msg, config.tools) catch |e| {
+        maybeApplyTextToolCallFallback(allocator, &assistant_msg, advertised) catch |e| {
             ai.log.log(.debug, "loop", "text_tool_fallback_failed", "err={s}", .{@errorName(e)});
         };
     }
@@ -1032,7 +1047,7 @@ fn runTurn(
     // instead of the standard tool_calls[] array.  The DSML tag format is
     // specific enough (Unicode fullwidth vbars) that false positives are
     // impossible in practice so no opt-in flag is needed.
-    maybeApplyDsmlThinkingFallback(allocator, &assistant_msg, config.tools) catch |e| {
+    maybeApplyDsmlThinkingFallback(allocator, &assistant_msg, advertised) catch |e| {
         ai.log.log(.debug, "loop", "dsml_thinking_fallback_failed", "err={s}", .{@errorName(e)});
     };
 
@@ -1083,7 +1098,7 @@ fn runTurn(
     const all_parallel = blk: {
         if (tool_calls.items.len <= 1) break :blk false;
         for (tool_calls.items) |tc| {
-            const td = findTool(config.tools, tc.name) orelse break :blk false;
+            const td = findTool(advertised, tc.name) orelse break :blk false;
             if (td.execution_mode != .parallel) break :blk false;
         }
         break :blk true;
@@ -1115,6 +1130,22 @@ fn runTurn(
             continue;
         }
         const tool_def = maybe_tool.?;
+
+        // v3.x — guard: if the tool is deferred and not yet loaded, return
+        // an error result rather than executing with guessed arguments.
+        if (tool_def.defer_loading and findTool(advertised, tc.name) == null) {
+            const reason = try std.fmt.allocPrint(
+                allocator,
+                "Call tool_search with \"select:{s}\" to load it.",
+                .{tool_def.name},
+            );
+            defer allocator.free(reason);
+            const r = try makeErrorResult(allocator, reason);
+            try pushToolStart(out, io, allocator, tc.id, tool_def.name, tc.arguments_json);
+            try pushToolEnd(out, io, allocator, tc.id, tool_def, r);
+            try results.append(allocator, .{ .call_id = tc.id, .result = r, .terminate = false });
+            continue;
+        }
 
         // beforeToolCall
         if (config.before_tool_call) |hook| {
@@ -1708,7 +1739,10 @@ fn offloadToolResults(
     // Ensure the offload directory exists.
     if (offload_dir) |dir| {
         std.Io.Dir.cwd().createDirPath(io, dir) catch |err| {
-            ai.log.log(.warn, "loop", "offload_mkdir",
+            ai.log.log(
+                .warn,
+                "loop",
+                "offload_mkdir",
                 "failed to create offload dir '{s}': {s}",
                 .{ dir, @errorName(err) },
             );
@@ -1754,7 +1788,10 @@ fn offloadToolResults(
                 })) {
                     file_path = try allocator.dupe(u8, full_path);
                 } else |err| {
-                    ai.log.log(.warn, "loop", "offload_write",
+                    ai.log.log(
+                        .warn,
+                        "loop",
+                        "offload_write",
                         "failed to write offload file '{s}': {s}",
                         .{ full_path, @errorName(err) },
                     );
@@ -2100,18 +2137,21 @@ fn extractDsmlToolCall(
     if (std.mem.indexOf(u8, text, dsml_open) == null) return null;
 
     const invoke_pos = std.mem.indexOf(u8, text, dsml_invoke_tag) orelse return null;
-    const after_kw = text[invoke_pos + dsml_invoke_tag.len..];
+    const after_kw = text[invoke_pos + dsml_invoke_tag.len ..];
 
     const name = dsmlAttr(after_kw, "name") orelse return null;
 
     var matched = false;
     for (tools) |t| {
-        if (std.mem.eql(u8, t.name, name)) { matched = true; break; }
+        if (std.mem.eql(u8, t.name, name)) {
+            matched = true;
+            break;
+        }
     }
     if (!matched) return null;
 
     const gt = std.mem.indexOf(u8, after_kw, ">") orelse return null;
-    const param_region = after_kw[gt + 1..];
+    const param_region = after_kw[gt + 1 ..];
 
     // Build JSON args object from parameter tags.
     var buf: std.ArrayList(u8) = .empty;
@@ -2121,10 +2161,16 @@ fn extractDsmlToolCall(
     var pos: usize = 0;
     var first = true;
     while (std.mem.indexOfPos(u8, param_region, pos, dsml_param_tag)) |pstart| {
-        const rest = param_region[pstart + dsml_param_tag.len..];
-        const pname = dsmlAttr(rest, "name") orelse { pos = pstart + 1; continue; };
+        const rest = param_region[pstart + dsml_param_tag.len ..];
+        const pname = dsmlAttr(rest, "name") orelse {
+            pos = pstart + 1;
+            continue;
+        };
         const ptype = dsmlParamType(rest);
-        const pgt = std.mem.indexOf(u8, rest, ">") orelse { pos = pstart + 1; continue; };
+        const pgt = std.mem.indexOf(u8, rest, ">") orelse {
+            pos = pstart + 1;
+            continue;
+        };
         const val_s = pgt + 1;
         const val_e = blk: {
             const n_open = std.mem.indexOf(u8, rest[val_s..], dsml_open);
@@ -2163,7 +2209,7 @@ fn dsmlAttr(s: []const u8, attr: []const u8) ?[]const u8 {
     while (std.mem.indexOfPos(u8, s, i, attr)) |p| {
         const ok = p == 0 or s[p - 1] == ' ' or s[p - 1] == '\t';
         if (ok) {
-            const tail = s[p + attr.len..];
+            const tail = s[p + attr.len ..];
             if (tail.len >= 2 and tail[0] == '=' and tail[1] == '"') {
                 const vs = p + attr.len + 2;
                 const ve = std.mem.indexOfPos(u8, s, vs, "\"") orelse return null;
@@ -2345,23 +2391,43 @@ fn agentErrorCode(e: anyerror) ai.errors.Code {
     };
 }
 
-fn cloneTools(
+pub fn advertisedTools(
     allocator: std.mem.Allocator,
+    io: std.Io,
+    active_tool_set: ?*at.ActiveToolSet,
     tools: []const at.AgentTool,
-) ![]ai.types.Tool {
+) ![]at.AgentTool {
+    var out: std.ArrayList(at.AgentTool) = .empty;
+    defer out.deinit(allocator);
+    for (tools) |t| {
+        if (!t.defer_loading) try out.append(allocator, t);
+    }
+    if (active_tool_set) |active| {
+        active.mutex.lockUncancelable(io);
+        defer active.mutex.unlock(io);
+        for (active.loaded_names.items) |name| {
+            if (findTool(tools, name)) |t| {
+                if (t.defer_loading) try out.append(allocator, t);
+            }
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn cloneTools(allocator: std.mem.Allocator, tools: []const at.AgentTool) ![]ai.types.Tool {
     const out = try allocator.alloc(ai.types.Tool, tools.len);
     var cloned: usize = 0;
     errdefer {
         for (out[0..cloned]) |t| t.deinit(allocator);
         allocator.free(out);
     }
-    for (tools, 0..) |t, i| {
-        out[i] = .{
-            .name = try allocator.dupe(u8, t.name),
-            .description = try allocator.dupe(u8, t.description),
-            .parameters_json = try allocator.dupe(u8, t.parameters_json),
-        };
-        cloned = i + 1;
+    for (tools, out) |t, *dest| {
+        const name = try allocator.dupe(u8, t.name);
+        errdefer allocator.free(name);
+        const desc = try allocator.dupe(u8, t.description);
+        errdefer allocator.free(desc);
+        dest.* = .{ .name = name, .description = desc, .parameters_json = try allocator.dupe(u8, t.parameters_json) };
+        cloned += 1;
     }
     return out;
 }
@@ -2536,6 +2602,28 @@ fn fakeToolForTest(comptime name: []const u8) at.AgentTool {
         .parameters_json = "{}",
         .execute = Stub.execute,
     };
+}
+
+test "tool search: advertised schemas grow in activation order" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var active = at.ActiveToolSet.init(gpa);
+    defer active.deinit();
+    var tools = [_]at.AgentTool{ fakeToolForTest("mcp__mock__one"), fakeToolForTest("mcp__mock__two"), fakeToolForTest("tool_search") };
+    tools[0].defer_loading = true;
+    tools[1].defer_loading = true;
+    const before = try advertisedTools(gpa, io, &active, &tools);
+    defer gpa.free(before);
+    try testing.expectEqual(@as(usize, 1), before.len);
+    try testing.expectEqualStrings("tool_search", before[0].name);
+    try testing.expect(try active.tryAdd(io, tools[1].name));
+    try testing.expect(try active.tryAdd(io, tools[0].name));
+    const after = try advertisedTools(gpa, io, &active, &tools);
+    defer gpa.free(after);
+    try testing.expectEqual(@as(usize, 3), after.len);
+    try testing.expectEqualStrings(before[0].name, after[0].name);
+    try testing.expectEqualStrings(tools[1].name, after[1].name);
+    try testing.expectEqualStrings(tools[0].name, after[2].name);
 }
 
 test "extractTextToolCall: cloudflare-style {type, name, parameters}" {

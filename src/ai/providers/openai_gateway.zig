@@ -125,10 +125,11 @@ test "gateway reuses openai_chat request builder" {
     const gpa = testing.allocator;
     var user_content = [_]@import("../types.zig").ContentBlock{.{ .text = .{ .text = "hi" } }};
     var msgs = [_]@import("../types.zig").Message{.{ .role = .user, .content = &user_content, .timestamp = 0 }};
+    var tools = [_]types.Tool{.{ .name = "read", .description = "read a file", .parameters_json = "{\"type\":\"object\"}" }};
     const ctx: @import("../types.zig").Context = .{
         .system_prompt = "",
         .messages = &msgs,
-        .tools = &.{},
+        .tools = &tools,
     };
     const model: @import("../types.zig").Model = .{
         .id = "llama3.2",
@@ -143,4 +144,7 @@ test "gateway reuses openai_chat request builder" {
     defer gpa.free(body_canonical);
 
     try testing.expectEqualStrings(body_canonical, body_gw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, body_gw, .{});
+    defer parsed.deinit();
+    try testing.expect(parsed.value.object.get("parallel_tool_calls") == null);
 }

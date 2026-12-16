@@ -506,6 +506,7 @@ pub const Session = struct {
     /// True only when `--mcp-code-mode` generated the SDK, started the
     /// bridge, and replaced raw `mcp__*` tools with `code_exec`.
     mcp_code_mode_active: bool = false,
+    active_tool_set: ?*at.ActiveToolSet = null,
     /// v3.x — shared HTTP client for the agent loop and subagents.
     /// Reused across turns and borrowed by subagents to avoid a new
     /// TLS handshake from a deeply nested thread (gvisor workaround).
@@ -583,6 +584,7 @@ pub const Session = struct {
         }
         self.transcript.deinit();
         self.allocator.free(self.system_prompt);
+        if (self.active_tool_set) |active| active.deinit();
         self.allocator.free(self.session_id);
         if (self.parent_dir) |p| self.allocator.free(p);
         self.bash_state.deinit();
@@ -806,6 +808,7 @@ pub fn initSession(
     // Apply env-var overrides (`FRANKY_MCP_CODE_MODE`, timeouts, etc.)
     // matching print mode's `config_mod.resolve()`.
     config_mod.applyEnvOverrides(cfg, environ_map);
+    try config_mod.validateToolSearchOptions(cfg);
 
     // v2.17 — cache argv + exe path so a later `/restart` can
     // spawn a fresh binary. Best-effort; restart simply won't work
@@ -1236,6 +1239,11 @@ pub fn initSession(
         session.tools = final_tools;
     }
 
+    const search = try config_mod.setupToolSearch(session.role_arena.allocator(), allocator, io, cfg, session.tools, &session.permission_store);
+    session.tools = search.tools;
+    session.active_tool_set = search.active;
+    errdefer if (search.active) |active| active.deinit();
+
     // v3.x — A2UI PoC wiring (off by default; `--a2ui` /
     // `tools.a2ui.enabled`). Appends the `a2ui_render` tool, points
     // the A2UI session state at the SSE broadcast trampoline, and
@@ -1255,6 +1263,11 @@ pub fn initSession(
         session.system_prompt = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ trimmed, a2ui_mod.system_prompt_block });
     } else {
         session.system_prompt = try print_mode.buildSystemPromptIo(allocator, io, environ, environ_map, cfg, null, session.mcp_code_mode_active);
+    }
+    if (session.active_tool_set != null) {
+        const base = session.system_prompt;
+        defer allocator.free(base);
+        session.system_prompt = try tools_mod.tool_search.appendDeferredNames(allocator, base, session.tools);
     }
 }
 
@@ -3298,6 +3311,7 @@ fn runOneTurnInternal(
                 },
                 .system_prompt = session.system_prompt,
                 .tools = session.tools,
+                .active_tool_set = session.active_tool_set,
                 .registry = &session.registry,
                 .cancel = &session.cancel,
                 .guardrails = &session.guardrail_state,
@@ -3700,14 +3714,16 @@ fn respondRole(
     allocator: std.mem.Allocator,
 ) void {
     const sandboxed = role_mod.detectSandboxFromMap(session.environ_map);
-    // Collect extension tool names so the web UI tooltip shows
-    // them alongside the built-in core tools. This reflects exactly
-    // what the model sees — in --auto mode, filtered-out MCP tools
-    // are absent from session.tools and therefore absent from the
-    // tooltip.
+    // The registry includes unloaded tools; use the same snapshot as
+    // provider requests so the tooltip only lists advertised schemas.
+    const advertised = agent.loop.advertisedTools(allocator, io, session.active_tool_set, session.tools) catch {
+        sse_mod.respondStatus(stream, io, 500, "Internal Server Error");
+        return;
+    };
+    defer allocator.free(advertised);
     var ext_tool_names: std.ArrayList([]const u8) = .empty;
     defer ext_tool_names.deinit(allocator);
-    for (session.tools) |t| {
+    for (advertised) |t| {
         if (session.role_gate.set.allows(t.name)) continue;
         if (session.role_gate.set.isKnownButDisabled(t.name)) continue;
         ext_tool_names.append(allocator, t.name) catch {};
@@ -7511,6 +7527,14 @@ test "proxy: subscriber slot leak fix - shutdown_on_close flag exists" {
 }
 
 test "proxy: initSession activates --mcp-code-mode (SDK + bridge + code_exec + system prompt)" {
+    try testProxyMcpMode(false);
+}
+
+test "proxy: initSession registers tool_search and activates a deferred MCP tool" {
+    try testProxyMcpMode(true);
+}
+
+fn testProxyMcpMode(search_enabled: bool) !void {
     var threaded = test_h.threadedIo();
     defer threaded.deinit();
     const io = threaded.io();
@@ -7630,6 +7654,7 @@ test "proxy: initSession activates --mcp-code-mode (SDK + bridge + code_exec + s
         "code",
         "--no-session",
         "--no-memory",
+        if (search_enabled) "--tool-search=on" else "--tool-search=off",
         "--mcp-configs",
         mcp_cfg_path,
     });
@@ -7639,12 +7664,30 @@ test "proxy: initSession activates --mcp-code-mode (SDK + bridge + code_exec + s
     defer env_map.deinit();
     try env_map.put("PWD", ws_root);
     // Also exercise FRANKY_MCP_CODE_MODE env fallback in proxy mode.
-    try env_map.put("FRANKY_MCP_CODE_MODE", "1");
+    if (!search_enabled) try env_map.put("FRANKY_MCP_CODE_MODE", "1");
 
     const env: std.process.Environ = .empty;
     var session: Session = undefined;
     try initSession(&session, gpa, io, env, &env_map, &cfg, &.{"franky"});
     defer session.deinit();
+
+    if (search_enabled) {
+        const active = session.active_tool_set orelse return error.MissingActiveToolSet;
+        const name = "mcp__tracker__get_ticket";
+        var search_tool: ?at.AgentTool = null;
+        for (session.tools) |t| {
+            if (std.mem.eql(u8, t.name, "tool_search")) search_tool = t;
+            if (std.mem.eql(u8, t.name, name)) try testing.expect(t.defer_loading);
+        }
+        try testing.expect(std.mem.indexOf(u8, session.system_prompt, name) != null);
+        try testing.expect(!active.contains(io, name));
+        const tool = search_tool orelse return error.MissingToolSearch;
+        var result = try tool.execute(&tool, gpa, io, "search", "{\"query\":\"select:mcp__tracker__get_ticket\"}", &session.cancel, .{});
+        defer result.deinit(gpa);
+        try testing.expect(!result.is_error);
+        try testing.expect(active.contains(io, name));
+        return;
+    }
 
     try testing.expect(session.mcp_code_mode_active);
     try testing.expect(session.mcp_bridge != null);

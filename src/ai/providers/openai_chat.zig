@@ -763,6 +763,7 @@ test "buildRequestJson: system prompt + user text + model + stream flag" {
     try testing.expect(std.mem.indexOf(u8, body, "\"model\":\"gpt-5\"") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"stream\":true") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"stream_options\":{\"include_usage\":true}") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"parallel_tool_calls\"") == null);
     try testing.expect(std.mem.indexOf(u8, body, "\"role\":\"system\"") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"content\":\"You are a helpful assistant.\"") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"role\":\"user\"") != null);
@@ -813,6 +814,9 @@ test "buildRequestJson: tool schema under function wrapper" {
     const body = try buildRequestJson(gpa, model, ctx, .{});
     defer gpa.free(body);
 
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
+    defer parsed.deinit();
+    try testing.expect(parsed.value.object.get("parallel_tool_calls") == null);
     try testing.expect(std.mem.indexOf(u8, body, "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"description\":\"look up the weather\"") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"parameters\":{\"type\":\"object\"") != null);
