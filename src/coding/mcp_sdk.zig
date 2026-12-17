@@ -70,6 +70,8 @@ pub fn generate(
 
     for (mcp_tools) |t| {
         const ctx: *mcp_mod.McpToolCtx = @ptrCast(@alignCast(t.ctx orelse continue));
+        // The shared read tool retains its ordinary agent-tool surface in
+        // code mode; only raw mcp__ tools are generated into this module.
         const gop = try by_server.getOrPut(ctx.server_name);
         if (!gop.found_existing) {
             gop.value_ptr.* = .empty;

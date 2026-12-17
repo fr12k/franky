@@ -469,6 +469,7 @@ fn initSession(
         .environ = environ,
         .environ_map = environ_map,
         .parent_tools = session.tools,
+        .mcp_client = session.mcp_client,
         .parent_role = session.role_gate.role,
         .parent_profile = cfg.profile orelse "",
         .presets = preset_reg,
@@ -495,6 +496,11 @@ fn initSession(
     session.tools = final_tools;
 
     session.system_prompt = try print_mode.buildSystemPromptIo(allocator, io, environ, environ_map, cfg, null, false);
+    if (session.mcp_client) |client| if (client.prompt) |section| {
+        const base = session.system_prompt;
+        defer allocator.free(base);
+        session.system_prompt = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, section });
+    };
 }
 
 fn fauxShim(ctx: ai.registry.StreamCtx) anyerror!void {

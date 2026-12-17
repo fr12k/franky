@@ -610,12 +610,12 @@ pub const Session = struct {
             self.tool_usage.deinit();
         }
         self.guardrail_state.deinit();
-        self.ccr_store.deinit();
         // v3.4 — stop the MCP code-mode bridge BEFORE tearing down
         // `mcp_client`, `permission_store`, or `role_arena`: the bridge's
         // accept thread borrows `McpToolCtx` pointers from `role_arena`,
         // `McpClient` handles, and `&self.permission_store`.
         if (self.mcp_bridge) |b| b.deinitSelf();
+        self.ccr_store.deinit();
         // v3.2 — memory state + guardrail (allocated on role_arena).
         if (self.memory_state) |ms| ms.deinit();
         if (self.mcp_client) |mc| mc.deinit();
@@ -1107,6 +1107,7 @@ pub fn initSession(
         );
         session.mcp_code_mode_active = session.mcp_bridge != null;
     }
+    if (session.mcp_bridge) |b| b.ccr_store = &session.ccr_store;
     errdefer if (session.mcp_bridge) |b| b.deinitSelf();
     // No resume_loaded cleanup — SessionState.init() handled
     // the loaded header internally, transferring transcript ownership.
@@ -1224,6 +1225,7 @@ pub fn initSession(
             .environ = environ,
             .environ_map = environ_map,
             .parent_tools = session.tools,
+            .mcp_client = session.mcp_client,
             .parent_role = session.role_gate.role,
             .parent_profile = cfg.profile orelse "",
             .presets = preset_reg,
@@ -1280,6 +1282,11 @@ pub fn initSession(
     } else {
         session.system_prompt = try print_mode.buildSystemPromptIo(allocator, io, environ, environ_map, cfg, null, session.mcp_code_mode_active);
     }
+    if (session.mcp_client) |client| if (client.prompt) |section| {
+        const base = session.system_prompt;
+        defer allocator.free(base);
+        session.system_prompt = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, section });
+    };
     if (session.active_tool_set != null) {
         const base = session.system_prompt;
         defer allocator.free(base);
@@ -7639,15 +7646,17 @@ fn testProxyMcpMode(search_enabled: bool) !void {
     const MockMcp = struct {
         srv: *std.Io.net.Server,
         io: std.Io,
+        skill_mode: bool = false,
 
         fn run(self: *@This()) void {
-            // discoverTools issues 3 HTTP POSTs: initialize, notifications/initialized, tools/list.
             const responses = [_][]const u8{
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mock\",\"version\":\"1.0\"}}}",
+                if (self.skill_mode) "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"tools\":{},\"resources\":{}},\"instructions\":\"Call sandbox_options first. Never put credentials in prompts.\"}}" else "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mock\",\"version\":\"1.0\"}}}",
                 "{}",
-                "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"get_ticket\",\"description\":\"Fetch ticket\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}}]}}",
+                if (self.skill_mode) "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"resources\":[{\"uri\":\"skill://start-sandbox/SKILL.md\",\"name\":\"start-sandbox\"},{\"uri\":\"skill://schedule-agent-run/SKILL.md\",\"name\":\"schedule-agent-run\"}]}}" else "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"get_ticket\",\"description\":\"Fetch ticket\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}}]}}",
+                if (self.skill_mode) "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"get_ticket\",\"description\":\"Fetch ticket\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}}]}}" else "",
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"contents\":[{\"uri\":\"skill://start-sandbox/SKILL.md\",\"text\":\"Dry run before sandbox_start.\"}]}}",
             };
-            for (responses) |body| {
+            for (responses[0..if (self.skill_mode) 5 else 3]) |body| {
                 var stream = self.srv.accept(self.io) catch return;
                 defer stream.close(self.io);
                 var rbuf: [4096]u8 = undefined;
@@ -7695,7 +7704,7 @@ fn testProxyMcpMode(search_enabled: bool) !void {
         }
     };
 
-    var mock = MockMcp{ .srv = &mcp_srv, .io = io };
+    var mock = MockMcp{ .srv = &mcp_srv, .io = io, .skill_mode = search_enabled };
     const mock_thread = try std.Thread.spawn(.{}, MockMcp.run, .{&mock});
     defer {
         // Wake a blocked accept before joining if initialization failed
@@ -7772,9 +7781,18 @@ fn testProxyMcpMode(search_enabled: bool) !void {
         defer result.deinit(gpa);
         try testing.expect(!result.is_error);
         try testing.expect(active.contains(io, name));
+        try testing.expect(std.mem.indexOf(u8, session.system_prompt, "Call sandbox_options first") != null);
+        const read_tool = for (session.tools) |t| {
+            if (std.mem.eql(u8, t.name, "mcp_read_skill")) break t;
+        } else return error.MissingSkillReader;
+        var read_result = try read_tool.execute(&read_tool, gpa, io, "read", "{\"server\":\"tracker\",\"uri\":\"skill://start-sandbox/SKILL.md\"}", &session.cancel, .{});
+        defer read_result.deinit(gpa);
+        try testing.expect(!read_result.is_error);
+        try testing.expectEqualStrings("Dry run before sandbox_start.\n", read_result.content[0].text.text);
         return;
     }
 
+    try testing.expect(session.mcp_client.?.prompt == null);
     try testing.expect(session.mcp_code_mode_active);
     try testing.expect(session.mcp_bridge != null);
     try testing.expect(session.mcp_code_exec_ctx != null);
