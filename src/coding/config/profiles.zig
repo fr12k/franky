@@ -33,6 +33,7 @@ pub const ProfileError = error{
     MalformedProfile,
     MissingValue,
     UnknownMode,
+    UnknownOutputFormat,
     UnknownThinkingLevel,
 } || std.mem.Allocator.Error;
 
@@ -48,6 +49,7 @@ pub const Profile = struct {
     base_url: ?[]const u8 = null,
     thinking: ?[]const u8 = null,
     mode: ?[]const u8 = null,
+    output_format: ?[]const u8 = null,
     prompts: ?bool = null,
     yes: ?bool = null,
     ask_tools: ?[]const u8 = null,
@@ -306,6 +308,7 @@ fn parseProfileObject(
     if (try optString(arena, environ_map, obj, "base_url")) |v| p.base_url = v;
     if (try optString(arena, environ_map, obj, "thinking")) |v| p.thinking = v;
     if (try optString(arena, environ_map, obj, "mode")) |v| p.mode = v;
+    if (try optString(arena, environ_map, obj, "output_format")) |v| p.output_format = v;
     if (optBool(obj, "prompts")) |v| p.prompts = v;
     if (optBool(obj, "yes")) |v| p.yes = v;
     if (try optString(arena, environ_map, obj, "ask_tools")) |v| p.ask_tools = v;
@@ -479,6 +482,7 @@ pub fn applyToCfg(
     };
     try applyProfileThinking(cfg, profile);
     try applyProfileMode(cfg, profile);
+    try applyProfileOutputFormat(cfg, profile);
 }
 
 fn applyProfileEnv(profile: Profile, environ_map: *std.process.Environ.Map) !void {
@@ -601,7 +605,6 @@ fn applyProfileMode(cfg: *cli.Config, profile: Profile) ProfileError!void {
     };
 }
 
-
 fn parseThinking(s: []const u8) !ait.ThinkingLevel {
     if (std.mem.eql(u8, s, "off")) return .off;
     if (std.mem.eql(u8, s, "minimal")) return .minimal;
@@ -610,6 +613,12 @@ fn parseThinking(s: []const u8) !ait.ThinkingLevel {
     if (std.mem.eql(u8, s, "high")) return .high;
     if (std.mem.eql(u8, s, "xhigh")) return .xhigh;
     return error.UnknownThinkingLevel;
+}
+
+fn applyProfileOutputFormat(cfg: *cli.Config, profile: Profile) ProfileError!void {
+    if (!cfg.output_format_explicit) if (profile.output_format) |v| {
+        cfg.output_format = cli.OutputFormat.fromString(v) orelse return error.UnknownOutputFormat;
+    };
 }
 
 fn parseMode(s: []const u8) !cli.Mode {
@@ -1152,4 +1161,3 @@ test "applyProfile: explicit attribution overrides round-trip" {
     try testing.expectEqualStrings("myfork", cfg.openrouter_title.?);
     try testing.expectEqualStrings("cli-agent,cloud-agent", cfg.openrouter_categories.?);
 }
-

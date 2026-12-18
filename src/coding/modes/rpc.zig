@@ -286,7 +286,7 @@ fn initSession(
         const ra = session.role_arena.allocator();
         const hc = try ra.create(ai.http.Client);
         hc.* = .{ .allocator = allocator, .io = io };
-        _ = ai.http.setupClientFromEnv(hc, allocator, environ_map) catch |e| {
+        hc.initDefaultProxies(ra, environ_map) catch |e| {
             ai.log.log(.warn, "rpc", "proxy_setup_failed", "err={s}", .{@errorName(e)});
         };
         session.http_client = hc;

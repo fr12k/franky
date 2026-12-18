@@ -937,6 +937,110 @@ fn appendMessageJson(
     try buf.appendSlice(allocator, "}");
 }
 
+/// Token totals shared by the transcript's cost-state line and print mode's
+/// JSON result envelope. Input tokens exclude cache reads and cache writes.
+pub const UsageTotals = struct {
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    cache_read_input_tokens: u64 = 0,
+    cache_creation_input_tokens: u64 = 0,
+};
+
+/// All per-assistant-message aggregation needed by the two output formats.
+pub const TranscriptUsage = struct {
+    models: std.StringArrayHashMapUnmanaged(ModelUsageAccum) = .empty,
+    totals: UsageTotals = .{},
+    total_cost_usd: f64 = 0,
+    has_unknown_cost: bool = false,
+
+    pub fn deinit(self: *TranscriptUsage, allocator: std.mem.Allocator) void {
+        for (self.models.keys()) |key| allocator.free(key);
+        self.models.deinit(allocator);
+    }
+};
+
+/// Aggregate assistant usage once, so stdout and transcript accounting cannot
+/// drift. Keys in `models` retain first-appearance order for stable output.
+pub fn aggregateTranscriptUsage(
+    allocator: std.mem.Allocator,
+    transcript: *const agent_mod.loop.Transcript,
+) !TranscriptUsage {
+    var result: TranscriptUsage = .{};
+    errdefer result.deinit(allocator);
+    for (transcript.messages.items) |m| {
+        if (m.role != .assistant) continue;
+        const u = m.usage orelse {
+            // No usage object means this assistant's cost is unknown.
+            result.has_unknown_cost = true;
+            continue;
+        };
+        // Empty usage contributes no model bucket, but still has no cost data.
+        if (u.isEmpty()) {
+            result.has_unknown_cost = true;
+            continue;
+        }
+        const prov = m.provider orelse "unknown";
+        const mdl = m.model orelse "unknown";
+        const key = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ prov, mdl });
+        const gop = result.models.getOrPut(allocator, key) catch |err| {
+            allocator.free(key);
+            return err;
+        };
+        if (gop.found_existing) allocator.free(key) else gop.value_ptr.* = .{};
+        const acc = gop.value_ptr;
+        const cached = u.cache_read +| u.cache_write;
+        const uncached_input: u64 = if (u.input > cached) u.input - cached else 0;
+        acc.input_tokens += uncached_input;
+        acc.output_tokens += u.output;
+        acc.thinking_tokens += u.thinking_tokens;
+        acc.cache_read_input_tokens += u.cache_read;
+        acc.cache_creation_input_tokens += u.cache_write;
+        acc.cache_creation_ephemeral_5m_input_tokens += u.cache_creation_ephemeral_5m;
+        acc.cache_creation_ephemeral_1h_input_tokens += u.cache_creation_ephemeral_1h;
+        acc.web_search_requests += u.web_search_requests;
+        result.totals.input_tokens += uncached_input;
+        result.totals.output_tokens += u.output;
+        result.totals.cache_read_input_tokens += u.cache_read;
+        result.totals.cache_creation_input_tokens += u.cache_write;
+        if (u.costTotal()) |c| {
+            acc.cost_usd += c;
+            result.total_cost_usd += c;
+        } else {
+            acc.has_unknown_cost = true;
+            result.has_unknown_cost = true;
+        }
+    }
+    return result;
+}
+
+/// Claude-Code-compatible result emitted by print mode with
+/// `--output-format json`. std.json handles model-result escaping; the cost
+/// uses the same forced-decimal formatter as the cost-state line.
+pub const PrintResultEnvelope = struct {
+    type: []const u8 = "result",
+    subtype: []const u8,
+    is_error: bool,
+    result: []const u8,
+    session_id: []const u8,
+    num_turns: u32,
+    duration_ms: u64,
+    duration_api_ms: u64,
+    total_cost_usd: f64,
+    has_unknown_cost: bool,
+    usage: UsageTotals,
+    model: []const u8,
+
+    pub const json_meta = .{
+        .total_cost_usd = .{ .format = .float_force_decimal },
+    };
+
+    pub fn jsonStringify(self: PrintResultEnvelope, jw: anytype) !void {
+        var safe = self;
+        if (!std.math.isFinite(safe.total_cost_usd)) safe.total_cost_usd = 0;
+        try json_meta_mod.stringifyWithMeta(safe, jw);
+    }
+};
+
 /// v1.32.0 — per-model usage accumulator used while building the
 /// `cost-state` line's `modelUsage` map. Keyed by `"<provider>/<model>"`.
 const ModelUsageAccum = struct {
@@ -1034,50 +1138,8 @@ fn renderCostStateLine(
     transcript: *const agent_mod.loop.Transcript,
 ) !CostFingerprint {
     const line_start = out.items.len;
-    // Insertion order (first appearance in the transcript) makes the
-    // serialized model map stable across saves with unchanged totals.
-    var models: std.StringArrayHashMapUnmanaged(ModelUsageAccum) = .empty;
-    defer {
-        for (models.keys()) |key| allocator.free(key);
-        models.deinit(allocator);
-    }
-    var total_cost_usd: f64 = 0;
-    var any_unknown_cost = false;
-    for (transcript.messages.items) |m| {
-        if (m.role != .assistant) continue;
-        const u = m.usage orelse continue;
-        if (u.isEmpty()) continue;
-        const prov = m.provider orelse "unknown";
-        const mdl = m.model orelse "unknown";
-        const key = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ prov, mdl });
-        const gop = models.getOrPut(allocator, key) catch |err| {
-            allocator.free(key);
-            return err;
-        };
-        if (gop.found_existing) allocator.free(key) else gop.value_ptr.* = .{};
-        const acc = gop.value_ptr;
-        // v1.33.0 — Claude Code reports only the uncached portion in
-        // `inputTokens`. Franky's `Usage.input` includes cached tokens,
-        // so subtract cache_read + cache_write (clamped ≥ 0) per turn.
-        // Saturating add guards against u64 overflow.
-        const cached = u.cache_read +| u.cache_write;
-        const uncached_input: u64 = if (u.input > cached) u.input - cached else 0;
-        acc.input_tokens += uncached_input;
-        acc.output_tokens += u.output;
-        acc.thinking_tokens += u.thinking_tokens;
-        acc.cache_read_input_tokens += u.cache_read;
-        acc.cache_creation_input_tokens += u.cache_write;
-        acc.cache_creation_ephemeral_5m_input_tokens += u.cache_creation_ephemeral_5m;
-        acc.cache_creation_ephemeral_1h_input_tokens += u.cache_creation_ephemeral_1h;
-        acc.web_search_requests += u.web_search_requests;
-        if (u.costTotal()) |c| {
-            acc.cost_usd += c;
-            total_cost_usd += c;
-        } else {
-            acc.has_unknown_cost = true;
-            any_unknown_cost = true;
-        }
-    }
+    var usage = try aggregateTranscriptUsage(allocator, transcript);
+    defer usage.deinit(allocator);
 
     // totalDuration = now - startTime (wall-clock session length).
     const now_ms = @import("../../ai/stream.zig").nowMillis();
@@ -1097,7 +1159,7 @@ fn renderCostStateLine(
     // the `CostStateLine` wire struct's `jsonStringify` hook (std.json),
     // which renames snake_case → camelCase via `json_meta`. Non-finite
     // `totalCostUSD` is clamped to 0 (not valid JSON).
-    const safe_total_cost = if (std.math.isFinite(total_cost_usd)) total_cost_usd else 0;
+    const safe_total_cost = if (std.math.isFinite(usage.total_cost_usd)) usage.total_cost_usd else 0;
     try appendJsonF64Field(out, allocator, ",\"totalCostUSD\":", safe_total_cost);
     const line = CostStateLine{
         .total_api_duration_ms = cs.total_api_duration_ms,
@@ -1124,7 +1186,7 @@ fn renderCostStateLine(
     // Each accumulator's stringify hook emits the fields including costUSD.
     try out.appendSlice(allocator, ",\"modelUsage\":{");
     var first = true;
-    var mit = models.iterator();
+    var mit = usage.models.iterator();
     while (mit.next()) |e| {
         if (!first) try out.append(allocator, ',');
         first = false;
@@ -1140,7 +1202,7 @@ fn renderCostStateLine(
     try out.appendSlice(allocator, "}");
 
     try out.appendSlice(allocator, ",\"hasUnknownModelCost\":");
-    try out.appendSlice(allocator, if (any_unknown_cost) "true" else "false");
+    try out.appendSlice(allocator, if (usage.has_unknown_cost) "true" else "false");
     // A checkpoint should not create a new record just because wall time
     // passed. Hash all other serialized fields, including per-model usage.
     var fingerprint: CostFingerprint = undefined;
@@ -1714,6 +1776,72 @@ pub fn assertRefsInKeep(
 // ─── tests ─────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test "PrintResultEnvelope escapes result and forces a decimal cost" {
+    const envelope: PrintResultEnvelope = .{
+        .subtype = "success",
+        .is_error = false,
+        .result = "quotes: \"\nUnicode: ✓",
+        .session_id = "session-1",
+        .num_turns = 1,
+        .duration_ms = 12,
+        .duration_api_ms = 8,
+        .total_cost_usd = 0,
+        .has_unknown_cost = false,
+        .usage = .{},
+        .model = "faux-1",
+    };
+    const json = try std.json.Stringify.valueAlloc(testing.allocator, envelope, .{});
+    defer testing.allocator.free(json);
+    try testing.expect(std.mem.indexOf(u8, json, "\"total_cost_usd\":0.0") != null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(envelope.result, parsed.value.object.get("result").?.string);
+
+    const nonfinite_json = try std.json.Stringify.valueAlloc(testing.allocator, PrintResultEnvelope{
+        .subtype = "error_during_execution",
+        .is_error = true,
+        .result = "",
+        .session_id = "",
+        .num_turns = 0,
+        .duration_ms = 0,
+        .duration_api_ms = 0,
+        .total_cost_usd = std.math.inf(f64),
+        .has_unknown_cost = true,
+        .usage = .{},
+        .model = "faux-1",
+    }, .{});
+    defer testing.allocator.free(nonfinite_json);
+    try testing.expect(std.mem.indexOf(u8, nonfinite_json, "\"total_cost_usd\":0.0") != null);
+}
+
+test "aggregateTranscriptUsage shares uncached token and cost accounting" {
+    var transcript = agent_mod.loop.Transcript.init(testing.allocator);
+    defer transcript.deinit();
+    const content = try testing.allocator.alloc(ai.types.ContentBlock, 0);
+    try transcript.append(.{
+        .role = .assistant,
+        .content = content,
+        .timestamp = 0,
+        .usage = .{
+            .input = 100,
+            .output = 20,
+            .cache_read = 25,
+            .cache_write = 5,
+            .cost_output = 0.25,
+        },
+        .provider = try testing.allocator.dupe(u8, "faux"),
+        .model = try testing.allocator.dupe(u8, "faux-1"),
+    });
+    var usage = try aggregateTranscriptUsage(testing.allocator, &transcript);
+    defer usage.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 70), usage.totals.input_tokens);
+    try testing.expectEqual(@as(u64, 20), usage.totals.output_tokens);
+    try testing.expectEqual(@as(u64, 25), usage.totals.cache_read_input_tokens);
+    try testing.expectEqual(@as(u64, 5), usage.totals.cache_creation_input_tokens);
+    try testing.expectEqual(@as(f64, 0.25), usage.total_cost_usd);
+    try testing.expect(!usage.has_unknown_cost);
+}
 
 test "ModelUsageAccum.jsonStringify emits camelCase wire keys" {
     const accum = ModelUsageAccum{

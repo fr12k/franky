@@ -1406,7 +1406,7 @@ fn createProxyFromEnvVar(
     const proxy = try arena.create(Proxy);
     proxy.* = .{
         .protocol = protocol,
-        .host = raw_host,
+        .host = .{ .bytes = try arena.dupe(u8, raw_host.bytes) },
         .authorization = authorization,
         .port = uriPort(uri, protocol),
         .supports_connect = true,
