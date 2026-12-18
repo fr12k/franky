@@ -38,6 +38,7 @@ const extensions_mod = franky.coding.extensions;
 const ext_catalog = franky.coding.extensions_builtin.catalog;
 const config_mod = franky.coding.config.resolver;
 const session_create = franky.coding.session.create;
+const persistence_mod = @import("../session/persistence.zig");
 const sse_mod = @import("../sse.zig");
 const orchestrator = franky.coding.orchestrator;
 
@@ -82,6 +83,7 @@ pub fn run(
     var cfg = cli_mod.parse(allocator, argv) catch |e| switch (e) {
         error.MissingValue => return exitWithMessage(io, "missing value for flag; see --help\n", 2),
         error.UnknownMode => return exitWithMessage(io, "unknown --mode value; use print, rpc, or proxy\n", 2),
+        error.UnknownOutputFormat => return exitWithMessage(io, "unknown --output-format value; use text or json\n", 2),
         error.InvalidToolSearch => return exitWithMessage(io, "invalid --tool-search value; use on or off\n", 2),
         error.UnknownThinkingLevel => return exitWithMessage(io, "unknown --thinking value; use off|minimal|low|medium|high|xhigh\n", 2),
         else => |err| return err,
@@ -105,6 +107,7 @@ pub fn run(
             },
             error.MalformedProfile => return exitWithMessage(io, "malformed profile in settings.json\n", 2),
             error.UnknownMode => return exitWithMessage(io, "profile contains unknown mode\n", 2),
+            error.UnknownOutputFormat => return exitWithMessage(io, "profile contains unknown output format\n", 2),
             error.UnknownThinkingLevel => return exitWithMessage(io, "profile contains unknown thinking level\n", 2),
             else => |err| return err,
         };
@@ -337,6 +340,8 @@ fn runPrint(
         // Prevent the errdefer from double-freeing — ownership transferred.
         image_blocks.clearRetainingCapacity();
     }
+
+    const agent_started_ms = ai.stream.nowMillis();
 
     // ── Agent loop ─────────────────────────────────────────────────
     // v3.2 — recall memory context (L1) from previous sessions
@@ -593,10 +598,14 @@ fn runPrint(
     }
 
     var saw_error = false;
+    var max_turns_exceeded = false;
+    var num_turns: u32 = 0;
     while (ch.next(io)) |ev| {
         switch (ev) {
             .message_update => |u| switch (u) {
-                .text => |t| stdout.interface.writeAll(t.delta) catch {},
+                .text => |t| if (cfg.output_format == .text) {
+                    stdout.interface.writeAll(t.delta) catch {};
+                },
                 else => {},
             },
             .tool_execution_start => |s| {
@@ -605,11 +614,13 @@ fn runPrint(
             .tool_execution_end => |e| {
                 ai.log.log(.info, "tool", "end", "id={s} is_error={}", .{ e.call_id, e.result.is_error });
             },
+            .turn_start => num_turns += 1,
             .agent_error => |details| {
                 saw_error = true;
+                max_turns_exceeded = details.code == .max_turns_exceeded;
                 ai.log.log(.err, "agent", "error", "code={s} message={s}", .{ details.code.toString(), details.message });
             },
-            .turn_end => {
+            .turn_end => if (cfg.output_format == .text) {
                 stdout.interface.writeAll("\n") catch {};
                 stdout.interface.flush() catch {};
             },
@@ -638,11 +649,85 @@ fn runPrint(
         session_state.persistBranches(allocator, io);
     }
 
+    if (cfg.output_format == .json) {
+        try writePrintResult(
+            allocator,
+            &stdout.interface,
+            &session_state.transcript,
+            &session_state.cost_state,
+            if (cfg.no_session) "" else session_state.id(),
+            resolved.model_id,
+            if (max_turns_exceeded) "error_max_turns" else if (saw_error) "error_during_execution" else "success",
+            num_turns,
+            elapsedMillis(agent_started_ms),
+        );
+    }
+
     if (saw_error) {
         // process.exit bypasses defers.
         persist_ctx.writer.deinit();
         std.process.exit(1);
     }
+}
+
+fn elapsedMillis(started_ms: i64) u64 {
+    return @intCast(@max(0, ai.stream.nowMillis() - started_ms));
+}
+
+/// Serialize the final result after session persistence. All dynamic text is
+/// escaped by std.json, including model output containing arbitrary Unicode.
+fn writePrintResult(
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    transcript: *const agent.loop.Transcript,
+    cost_state: *const ai.types.CostState,
+    session_id: []const u8,
+    model_id: []const u8,
+    subtype: []const u8,
+    num_turns: u32,
+    duration_ms: u64,
+) !void {
+    var usage = try persistence_mod.aggregateTranscriptUsage(allocator, transcript);
+    defer usage.deinit(allocator);
+    const result = try lastAssistantText(allocator, transcript);
+    defer allocator.free(result);
+    const envelope: persistence_mod.PrintResultEnvelope = .{
+        .subtype = subtype,
+        .is_error = !std.mem.eql(u8, subtype, "success"),
+        .result = result,
+        .session_id = session_id,
+        .num_turns = num_turns,
+        .duration_ms = duration_ms,
+        .duration_api_ms = cost_state.total_api_duration_ms,
+        .total_cost_usd = usage.total_cost_usd,
+        .has_unknown_cost = usage.has_unknown_cost,
+        .usage = usage.totals,
+        .model = model_id,
+    };
+    const json = try std.json.Stringify.valueAlloc(allocator, envelope, .{
+        .emit_null_optional_fields = false,
+    });
+    defer allocator.free(json);
+    try writer.writeAll(json);
+    try writer.writeByte('\n');
+    try writer.flush();
+}
+
+fn lastAssistantText(allocator: std.mem.Allocator, transcript: *const agent.loop.Transcript) ![]u8 {
+    var i = transcript.messages.items.len;
+    while (i > 0) {
+        i -= 1;
+        const message = transcript.messages.items[i];
+        if (message.role != .assistant) continue;
+        var text: std.ArrayList(u8) = .empty;
+        errdefer text.deinit(allocator);
+        for (message.content) |block| switch (block) {
+            .text => |t| try text.appendSlice(allocator, t.text),
+            else => {},
+        };
+        return text.toOwnedSlice(allocator);
+    }
+    return allocator.dupe(u8, "");
 }
 
 // ─── agent-loop worker thread ─────────────────────────────────────

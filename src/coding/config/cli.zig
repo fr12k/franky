@@ -25,6 +25,16 @@ const std = @import("std");
 const types = @import("../../ai/types.zig");
 
 pub const Mode = enum { print, rpc, proxy, worker };
+pub const OutputFormat = enum {
+    text,
+    json,
+
+    pub fn fromString(s: []const u8) ?OutputFormat {
+        if (std.mem.eql(u8, s, "text")) return .text;
+        if (std.mem.eql(u8, s, "json")) return .json;
+        return null;
+    }
+};
 
 pub const Config = struct {
     provider: ?[]const u8 = null,
@@ -102,6 +112,10 @@ pub const Config = struct {
     resume_id: ?[]const u8 = null,
     no_session: bool = false,
     mode: Mode = .print,
+    output_format: OutputFormat = .text,
+    /// Distinguishes the default from an explicit `--output-format text`,
+    /// which must override a profile's JSON setting.
+    output_format_explicit: bool = false,
     verbose: bool = false,
     show_help: bool = false,
     show_version: bool = false,
@@ -383,6 +397,7 @@ pub const Config = struct {
 pub const ParseError = error{
     MissingValue,
     UnknownMode,
+    UnknownOutputFormat,
     UnknownThinkingLevel,
     InvalidToolSearch,
 } || std.mem.Allocator.Error;
@@ -787,6 +802,10 @@ fn applyValuedFlag(cfg: *Config, name: []const u8, inline_value: ?[]const u8, i:
     } else if (std.mem.eql(u8, name, "--mode")) {
         const v = try takeValue(argv, i, inline_value);
         if (std.mem.eql(u8, v, "print")) cfg.mode = .print else if (std.mem.eql(u8, v, "rpc")) cfg.mode = .rpc else if (std.mem.eql(u8, v, "proxy")) cfg.mode = .proxy else if (std.mem.eql(u8, v, "worker")) cfg.mode = .worker else return error.UnknownMode;
+    } else if (std.mem.eql(u8, name, "--output-format")) {
+        const v = try takeValue(argv, i, inline_value);
+        cfg.output_format = OutputFormat.fromString(v) orelse return error.UnknownOutputFormat;
+        cfg.output_format_explicit = true;
     } else if (std.mem.eql(u8, name, "--image-stdin-mime")) {
         cfg.image_stdin_mime = try a.dupe(u8, try takeValue(argv, i, inline_value));
     } else {
@@ -844,6 +863,7 @@ pub const usage_text: []const u8 =
     \\  --resume ID                  Resume a prior session (implies --session)
     \\  --no-session                 Do not persist this run
     \\  --mode MODE                  print | rpc | proxy
+    \\  --output-format FORMAT       Print-mode stdout: text | json [default: text]
     \\  --proxy-port N               TCP port for --mode proxy (§4.7) [default: 8787]
     \\  --continue                   Resume the most-recent session in session-dir
     \\  --fork NAME                  Fork a new branch at the current head (§5.1)
@@ -1033,6 +1053,22 @@ test "parse: help and version" {
     var cfg2 = try parse(testing.allocator, &.{ "franky", "--version" });
     defer cfg2.deinit();
     try testing.expect(cfg2.show_version);
+}
+
+test "parse: output format defaults to text and rejects unknown values" {
+    var cfg = try parse(testing.allocator, &.{"franky"});
+    defer cfg.deinit();
+    try testing.expectEqual(OutputFormat.text, cfg.output_format);
+
+    var json_cfg = try parse(testing.allocator, &.{ "franky", "--output-format=json" });
+    defer json_cfg.deinit();
+    try testing.expectEqual(OutputFormat.json, json_cfg.output_format);
+    try testing.expect(json_cfg.output_format_explicit);
+
+    try testing.expectError(
+        error.UnknownOutputFormat,
+        parse(testing.allocator, &.{ "franky", "--output-format", "yaml" }),
+    );
 }
 
 test "parse: unknown thinking level errors" {

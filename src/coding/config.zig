@@ -1452,10 +1452,29 @@ pub fn resolve(
 
     // Faux provider seeding — use arena allocation so data survives resolve() return.
     if (std.mem.eql(u8, provider.provider_name, "faux")) {
-        const faux_reply = try std.fmt.allocPrint(a, "you said: {s}", .{cfg.prompt});
-        const faux_events = try a.alloc(ai.providers.faux.Event, 1);
-        faux_events[0] = .{ .text = .{ .text = faux_reply, .chunk_size = 8 } };
-        try faux_ptr.push(.{ .events = faux_events[0..] });
+        // Explicit scripts are a test surface for print-mode output contracts.
+        // Without them the historical prompt echo is byte-for-byte unchanged.
+        if (environ_map.get("FRANKY_FAUX_ERROR")) |message| {
+            const faux_events = try a.alloc(ai.providers.faux.Event, 1);
+            faux_events[0] = .{ .err = .{ .code = .internal, .message = message } };
+            try faux_ptr.push(.{ .events = faux_events[0..] });
+        } else if (environ_map.get("FRANKY_FAUX_TOOL_LOOP") != null) {
+            const faux_events = try a.alloc(ai.providers.faux.Event, 1);
+            faux_events[0] = .{ .tool_call = .{ .id = "faux-loop", .name = "unknown-tool", .args_json = "{}" } };
+            try faux_ptr.push(.{ .events = faux_events[0..] });
+        } else {
+            const faux_reply = environ_map.get("FRANKY_FAUX_RESPONSE") orelse try std.fmt.allocPrint(a, "you said: {s}", .{cfg.prompt});
+            const faux_events = try a.alloc(ai.providers.faux.Event, 2);
+            faux_events[0] = .{ .text = .{ .text = faux_reply, .chunk_size = 8 } };
+            faux_events[1] = .{ .usage = .{
+                .input = 20,
+                .output = 7,
+                .cache_read = 3,
+                .cache_write = 2,
+                .cost_output = 0.0105,
+            } };
+            try faux_ptr.push(.{ .events = faux_events[0..] });
+        }
     }
 
     // ── Step 7: Workspace + env policy ───────────────────────────
