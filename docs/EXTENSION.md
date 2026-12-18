@@ -124,3 +124,19 @@ The `Host` view gives access to `registerTool`, `registerPreset`, `registerComma
 4. **`sdk.zig`** — added `ext_catalog` re-export
 
 No changes to the agent loop, skill loading, or mode dispatch were needed — franky's existing architecture already supports all of this once the extension's tools are properly merged.
+## MCP instructions and skills
+
+HTTP MCP servers keep their existing `--mcp-configs` configuration. Franky
+reads server instructions from `initialize` and lists `skill://` resources.
+A bounded server-labelled prompt section includes the instructions and skill
+catalog; skill text is not loaded automatically.
+
+Call `mcp_read_skill` with the exact `server` and `uri` shown in the catalog.
+Reads go through `resources/read`, are limited to listed skills, and use the
+same server credentials and permission checks as the rest of the session.
+This works in print, proxy, RPC, subagents, and alongside tool search or MCP
+code mode. Code mode also accepts an authenticated bridge request with
+`method: "resources/read"`, `server`, and `uri`.
+
+Resource discovery failures do not disable discovered tools or instructions.
+MCP prompts and non-skill resources are not currently exposed as skills.

@@ -1828,7 +1828,9 @@ pub fn setupMcpCodeMode(
         return tools;
     }
     const mcp_only = mcpToolsOnly(arena, tools);
-    if (mcp_only.len == 0) {
+    var has_skill_reader = false;
+    for (tools) |t| if (std.mem.eql(u8, t.name, "mcp_read_skill")) { has_skill_reader = true; };
+    if (mcp_only.len == 0 and !has_skill_reader) {
         ai.log.log(.warn, "mcp-code", "resolve", "--mcp-code-mode set but no MCP tools discovered; ignoring", .{});
         return tools;
     }
@@ -1852,6 +1854,10 @@ pub fn setupMcpCodeMode(
         return tools;
     };
     errdefer bridge.deinitSelf();
+    for (tools) |t| if (std.mem.eql(u8, t.name, "mcp_read_skill")) {
+        const client: *mcp_mod.McpClient = @ptrCast(@alignCast(t.ctx orelse continue));
+        bridge.mcp_client = client;
+    };
     for (mcp_only) |t| {
         const ctx: *mcp_mod.McpToolCtx = @ptrCast(@alignCast(t.ctx orelse continue));
         bridge.registerTool(ctx) catch {};
@@ -2022,15 +2028,12 @@ pub fn discoverMcpTools(
     };
     mcp_client_ptr.* = mcp_client;
 
-    if (mcp_tools.len == 0) {
-        ai.log.log(.warn, "mcp", "discover", "no MCP tools discovered from {d} server(s)", .{mcp_servers.len});
-        return base_tools;
-    }
-
     ai.log.log(.info, "mcp", "discover", "discovered {d} MCP tools from {d} server(s)", .{ mcp_tools.len, mcp_servers.len });
-    const combined = try arena.alloc(at.AgentTool, base_tools.len + mcp_tools.len);
+    const extra: usize = if (mcp_client.skills.len > 0) 1 else 0;
+    const combined = try arena.alloc(at.AgentTool, base_tools.len + mcp_tools.len + extra);
     @memcpy(combined[0..base_tools.len], base_tools);
-    @memcpy(combined[base_tools.len..], mcp_tools);
+    @memcpy(combined[base_tools.len .. base_tools.len + mcp_tools.len], mcp_tools);
+    if (extra == 1) combined[combined.len - 1] = tools_mod.mcp_read_skill.toolWithCtx(mcp_client);
     return combined;
 }
 

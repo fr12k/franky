@@ -684,6 +684,7 @@ pub const Ctx = struct {
     /// by name. Also used as the fallback tool list when no
     /// preset registry is set (back-compat). Borrowed.
     parent_tools: []const at.AgentTool,
+    mcp_client: ?*const @import("../mcp/client.zig").McpClient = null,
     /// Parent's role. Sub-agents demote only — promotion errors.
     parent_role: role_mod.Role,
     /// Profile name the parent session was started with (the
@@ -1086,11 +1087,14 @@ fn runSubagent(
     // Inject "Current folder: <pwd>" so the sub-agent has an authoritative
     // cwd reference independent of what the parent LLM writes in the prompt.
     const pwd = ctx.environ.getPosix("PWD");
-    const sys_prompt: []const u8 = if (pwd) |p|
+    const local_prompt: []const u8 = if (pwd) |p|
         try std.fmt.allocPrint(allocator, "Current folder: {s}\n\n{s}", .{ p, std.mem.trimEnd(u8, sys_prompt_base, &std.ascii.whitespace) })
     else
         sys_prompt_base;
-    defer if (pwd != null) allocator.free(sys_prompt);
+    defer if (pwd != null) allocator.free(local_prompt);
+    const sys_prompt = if (ctx.mcp_client) |client| if (client.prompt) |section|
+        try std.fmt.allocPrint(allocator, "{s}{s}", .{ local_prompt, section }) else try allocator.dupe(u8, local_prompt) else try allocator.dupe(u8, local_prompt);
+    defer allocator.free(sys_prompt);
 
     // OpenRouter app-attribution for the sub-agent. Computed on the
     // sub-agent's config arena so the header slice + strings outlive the

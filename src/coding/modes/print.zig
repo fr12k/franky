@@ -224,6 +224,11 @@ fn runPrint(
     // ── Session / transcript ───────────────────────────────────────
     var session_state = try SessionState.init(allocator, io, environ, cfg);
     defer session_state.deinit(allocator);
+    if (resolved.mcp_bridge) |b| b.ccr_store = session_state.ccr_ctx.store;
+    defer if (resolved.mcp_bridge) |b| {
+        b.deinitSelf();
+        resolved.mcp_bridge = null;
+    };
 
     // v3.0 — wire the session's CCR context (store + stats) into the ccr_retrieve tool
     for (resolved.tools, 0..) |t, i| {
@@ -352,8 +357,13 @@ fn runPrint(
     } else if (cfg.memory_enabled) {
         cfg.memory_enabled = false;
     }
-    const base_prompt = try buildSystemPromptIo(allocator, io, environ, environ_map, cfg, memory_context, resolved.mcp_code_mode_active);
+    var base_prompt = try buildSystemPromptIo(allocator, io, environ, environ_map, cfg, memory_context, resolved.mcp_code_mode_active);
     defer allocator.free(base_prompt);
+    if (resolved.mcp_client) |client| if (client.prompt) |section| {
+        const next = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_prompt, section });
+        allocator.free(base_prompt);
+        base_prompt = next;
+    };
     const system_prompt = if (resolved.active_tool_set != null)
         try tools_mod.tool_search.appendDeferredNames(allocator, base_prompt, resolved.tools)
     else
@@ -401,6 +411,7 @@ fn runPrint(
     // Wire the shared client into the subagent Ctx so spawned subagents
     // reuse it instead of creating their own.
     resolved.subagent_ctx.http_client = &shared_http_client;
+    resolved.subagent_ctx.mcp_client = resolved.mcp_client;
 
     var persist_ctx: PersistCtx = .{
         .writer = session_mod.IncrementalSave.init(allocator, io),
