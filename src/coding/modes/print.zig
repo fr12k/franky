@@ -2,7 +2,7 @@
 //!
 //! Non-interactive driver:
 //!   - Assistant text streams to stdout.
-//!   - Tool-call metadata, agent errors, and session info go to stderr.
+//!   - Tool-call metadata and session info go to stderr; fatal errors also appear on stdout.
 //!   - Exit 0 on normal stop, 1 on agent error, 2 on CLI error.
 //!
 //! Provider selection: --provider explicitly, otherwise `anthropic` if an
@@ -598,6 +598,8 @@ fn runPrint(
     }
 
     var saw_error = false;
+    var error_message: ?[]const u8 = null;
+    defer if (error_message) |message| allocator.free(message);
     var max_turns_exceeded = false;
     var num_turns: u32 = 0;
     while (ch.next(io)) |ev| {
@@ -616,9 +618,18 @@ fn runPrint(
             },
             .turn_start => num_turns += 1,
             .agent_error => |details| {
-                saw_error = true;
-                max_turns_exceeded = details.code == .max_turns_exceeded;
                 ai.log.log(.err, "agent", "error", "code={s} message={s}", .{ details.code.toString(), details.message });
+                if (details.is_fatal) {
+                    saw_error = true;
+                    max_turns_exceeded = details.code == .max_turns_exceeded;
+                    if (cfg.output_format == .text) {
+                        stdout.interface.print("\nError ({s}): {s}\n", .{ details.code.toString(), details.message }) catch {};
+                        stdout.interface.flush() catch {};
+                    } else {
+                        if (error_message) |message| allocator.free(message);
+                        error_message = allocator.dupe(u8, details.message) catch null;
+                    }
+                }
             },
             .turn_end => if (cfg.output_format == .text) {
                 stdout.interface.writeAll("\n") catch {};
@@ -658,6 +669,7 @@ fn runPrint(
             if (cfg.no_session) "" else session_state.id(),
             resolved.model_id,
             if (max_turns_exceeded) "error_max_turns" else if (saw_error) "error_during_execution" else "success",
+            error_message,
             num_turns,
             elapsedMillis(agent_started_ms),
         );
@@ -666,6 +678,7 @@ fn runPrint(
     if (saw_error) {
         // process.exit bypasses defers.
         persist_ctx.writer.deinit();
+        if (error_message) |message| allocator.free(message);
         std.process.exit(1);
     }
 }
@@ -684,6 +697,7 @@ fn writePrintResult(
     session_id: []const u8,
     model_id: []const u8,
     subtype: []const u8,
+    error_message: ?[]const u8,
     num_turns: u32,
     duration_ms: u64,
 ) !void {
@@ -695,6 +709,7 @@ fn writePrintResult(
         .subtype = subtype,
         .is_error = !std.mem.eql(u8, subtype, "success"),
         .result = result,
+        .error_message = error_message,
         .session_id = session_id,
         .num_turns = num_turns,
         .duration_ms = duration_ms,

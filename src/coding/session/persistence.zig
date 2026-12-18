@@ -1021,6 +1021,7 @@ pub const PrintResultEnvelope = struct {
     subtype: []const u8,
     is_error: bool,
     result: []const u8,
+    error_message: ?[]const u8 = null,
     session_id: []const u8,
     num_turns: u32,
     duration_ms: u64,
@@ -1802,6 +1803,7 @@ test "PrintResultEnvelope escapes result and forces a decimal cost" {
         .subtype = "error_during_execution",
         .is_error = true,
         .result = "",
+        .error_message = "Provider error: \"credits\"\nHTTP 402",
         .session_id = "",
         .num_turns = 0,
         .duration_ms = 0,
@@ -1812,6 +1814,9 @@ test "PrintResultEnvelope escapes result and forces a decimal cost" {
         .model = "faux-1",
     }, .{});
     defer testing.allocator.free(nonfinite_json);
+    const parsed_error = try std.json.parseFromSlice(std.json.Value, testing.allocator, nonfinite_json, .{});
+    defer parsed_error.deinit();
+    try testing.expectEqualStrings("Provider error: \"credits\"\nHTTP 402", parsed_error.value.object.get("error_message").?.string);
     try testing.expect(std.mem.indexOf(u8, nonfinite_json, "\"total_cost_usd\":0.0") != null);
 }
 
