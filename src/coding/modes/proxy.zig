@@ -280,6 +280,7 @@ pub fn run(
         server_closed = true;
         // Broadcast a `close` SSE frame so browsers stop reconnecting.
         session.broadcastEvent(allocator, "event: close\ndata: {}\n\n");
+        session.checkpointOnShutdown();
         // Spawn the new binary and exit. Never returns on success.
         restart_mod.spawnAndExit(io) catch {
             // spawn failed (OOM?), log and continue so the old
@@ -464,6 +465,9 @@ pub const Session = struct {
     session_id: []u8,
     parent_dir: ?[]u8,
     created_at_ms: i64,
+    /// Incremental writer shared by slash handlers and the agent worker.
+    /// Access is serialized by `run_mutex` (or worker transcript exclusivity).
+    persist_writer: ?session_mod.IncrementalSave = null,
 
     /// v1.27.3 — bash-tool session state. Carries the on-disk
     /// session directory so over-50KB bash captures spill to
@@ -506,6 +510,7 @@ pub const Session = struct {
     /// True only when `--mcp-code-mode` generated the SDK, started the
     /// bridge, and replaced raw `mcp__*` tools with `code_exec`.
     mcp_code_mode_active: bool = false,
+    active_tool_set: ?*at.ActiveToolSet = null,
     /// v3.x — shared HTTP client for the agent loop and subagents.
     /// Reused across turns and borrowed by subagents to avoid a new
     /// TLS handshake from a deeply nested thread (gvisor workaround).
@@ -570,6 +575,16 @@ pub const Session = struct {
 
     events_mutex: std.Io.Mutex = .init,
 
+    fn checkpointOnShutdown(self: *Session) void {
+        // A restart must not wait for tools or interactive permissions.
+        // The running prompt saves completed turns independently.
+        if (!self.run_mutex.tryLock()) return;
+        defer self.run_mutex.unlock(self.io);
+        // Don't create a persisted session just by tearing down an idle
+        // server that never attempted a save.
+        if (self.persist_writer != null) persistSession(self, .checkpoint);
+    }
+
     pub fn deinit(self: *Session) void {
         // Join any in-flight /retry worker before freeing the
         // session: the worker holds `*Session` and dereferences it
@@ -581,8 +596,11 @@ pub const Session = struct {
             t.join();
             self.pending_retry_worker = null;
         }
+        self.checkpointOnShutdown();
+        if (self.persist_writer) |*writer| writer.deinit();
         self.transcript.deinit();
         self.allocator.free(self.system_prompt);
+        if (self.active_tool_set) |active| active.deinit();
         self.allocator.free(self.session_id);
         if (self.parent_dir) |p| self.allocator.free(p);
         self.bash_state.deinit();
@@ -592,12 +610,12 @@ pub const Session = struct {
             self.tool_usage.deinit();
         }
         self.guardrail_state.deinit();
-        self.ccr_store.deinit();
         // v3.4 — stop the MCP code-mode bridge BEFORE tearing down
         // `mcp_client`, `permission_store`, or `role_arena`: the bridge's
         // accept thread borrows `McpToolCtx` pointers from `role_arena`,
         // `McpClient` handles, and `&self.permission_store`.
         if (self.mcp_bridge) |b| b.deinitSelf();
+        self.ccr_store.deinit();
         // v3.2 — memory state + guardrail (allocated on role_arena).
         if (self.memory_state) |ms| ms.deinit();
         if (self.mcp_client) |mc| mc.deinit();
@@ -806,6 +824,7 @@ pub fn initSession(
     // Apply env-var overrides (`FRANKY_MCP_CODE_MODE`, timeouts, etc.)
     // matching print mode's `config_mod.resolve()`.
     config_mod.applyEnvOverrides(cfg, environ_map);
+    try config_mod.validateToolSearchOptions(cfg);
 
     // v2.17 — cache argv + exe path so a later `/restart` can
     // spawn a fresh binary. Best-effort; restart simply won't work
@@ -971,7 +990,7 @@ pub fn initSession(
         const ra = session.role_arena.allocator();
         const hc = try ra.create(ai.http.Client);
         hc.* = .{ .allocator = allocator, .io = io };
-        _ = ai.http.setupClientFromEnv(hc, allocator, environ_map) catch |e| {
+        hc.initDefaultProxies(ra, environ_map) catch |e| {
             ai.log.log(.warn, "proxy", "proxy_setup_failed", "err={s}", .{@errorName(e)});
         };
         session.http_client = hc;
@@ -1092,6 +1111,7 @@ pub fn initSession(
         );
         session.mcp_code_mode_active = session.mcp_bridge != null;
     }
+    if (session.mcp_bridge) |b| b.ccr_store = &session.ccr_store;
     errdefer if (session.mcp_bridge) |b| b.deinitSelf();
     // No resume_loaded cleanup — SessionState.init() handled
     // the loaded header internally, transferring transcript ownership.
@@ -1209,6 +1229,7 @@ pub fn initSession(
             .environ = environ,
             .environ_map = environ_map,
             .parent_tools = session.tools,
+            .mcp_client = session.mcp_client,
             .parent_role = session.role_gate.role,
             .parent_profile = cfg.profile orelse "",
             .presets = preset_reg,
@@ -1240,6 +1261,11 @@ pub fn initSession(
         session.tools = final_tools;
     }
 
+    const search = try config_mod.setupToolSearch(session.role_arena.allocator(), allocator, io, cfg, session.tools, &session.permission_store);
+    session.tools = search.tools;
+    session.active_tool_set = search.active;
+    errdefer if (search.active) |active| active.deinit();
+
     // v3.x — A2UI PoC wiring (off by default; `--a2ui` /
     // `tools.a2ui.enabled`). Appends the `a2ui_render` tool, points
     // the A2UI session state at the SSE broadcast trampoline, and
@@ -1259,6 +1285,16 @@ pub fn initSession(
         session.system_prompt = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ trimmed, a2ui_mod.system_prompt_block });
     } else {
         session.system_prompt = try print_mode.buildSystemPromptIo(allocator, io, environ, environ_map, cfg, null, session.mcp_code_mode_active);
+    }
+    if (session.mcp_client) |client| if (client.prompt) |section| {
+        const base = session.system_prompt;
+        defer allocator.free(base);
+        session.system_prompt = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, section });
+    };
+    if (session.active_tool_set != null) {
+        const base = session.system_prompt;
+        defer allocator.free(base);
+        session.system_prompt = try tools_mod.tool_search.appendDeferredNames(allocator, base, session.tools);
     }
 }
 
@@ -1344,10 +1380,11 @@ fn helpHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!void 
 
 fn clearHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!void {
     const px = proxySlashCtx(ctx);
+    if (px.session.persist_writer) |*writer| writer.invalidate();
     // Wipe the transcript in place; preserve session_id.
     for (px.session.transcript.messages.items) |*m| m.deinit(px.session.allocator);
     px.session.transcript.messages.clearRetainingCapacity();
-    persistSession(px.session);
+    persistSession(px.session, .messages);
     px.side_effect = .clear_transcript;
     try ctx.output.appendSlice(ctx.allocator, "Transcript cleared.");
 }
@@ -1542,7 +1579,8 @@ fn retryHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!void
     // Drop everything *after* the last user message — keep the
     // user message itself so the loop can re-run on the same input.
     truncateTranscriptFrom(&px.session.transcript, px.session.allocator, last_idx + 1);
-    persistSession(px.session);
+    if (px.session.persist_writer) |*writer| writer.invalidate();
+    persistSession(px.session, .messages);
 
     // Spawn a detached worker that takes run_mutex and runs the
     // agent loop. The dispatcher currently holds run_mutex; the
@@ -1592,7 +1630,8 @@ fn editHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!void 
     // Drop the user message AND everything after it — the user
     // is going to retype/edit and resubmit.
     truncateTranscriptFrom(&px.session.transcript, px.session.allocator, last_idx);
-    persistSession(px.session);
+    if (px.session.persist_writer) |*writer| writer.invalidate();
+    persistSession(px.session, .messages);
 
     // Surface the captured text in `data.text` so the browser
     // can prefill the input. Use the JSON-escape helper to be
@@ -1748,12 +1787,13 @@ fn compactHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!vo
         return;
     }
 
+    if (session.persist_writer) |*writer| writer.invalidate();
     // Persist the trimmed transcript so a reload doesn't lose
     // the compaction. `turn_restarted` is the closest matching
     // side-effect: it tells the UI to clear + rehydrate from
     // the server's projection, which now includes the
     // compaction_summary message.
-    persistSession(session);
+    persistSession(session, .messages);
     px.side_effect = .turn_restarted;
 
     var msg: std.ArrayList(u8) = .empty;
@@ -1855,7 +1895,7 @@ fn reviewHandler(ctx: *slash_mod.Ctx, args: []const []const u8) slash_mod.Error!
         .content = content,
         .timestamp = ai.stream.nowMillis(),
     });
-    persistSession(session);
+    persistSession(session, .messages);
 
     const ReviewArgs = struct { session: *Session };
     const reviewWorker = struct {
@@ -1946,25 +1986,36 @@ fn mintUlid(allocator: std.mem.Allocator) ![]u8 {
 /// logged and swallowed so a transient I/O error doesn't kill the
 /// listener. Caller holds `run_mutex` so transcript can't mutate
 /// during the write.
-fn persistSession(session: *Session) void {
-    const parent = session.parent_dir orelse return;
-    const title = computeTitle(&session.transcript);
-    const header = session_mod.SessionHeader{
-        .id = session.session_id,
+fn persistSession(session: *Session, reason: session_mod.IncrementalSave.SaveReason) void {
+    _ = session.parent_dir orelse return;
+    if (session.persist_writer == null) {
+        session.persist_writer = session_mod.IncrementalSave.init(session.allocator, session.io);
+    }
+    const info = session_create.PersistInfo{
+        .parent_dir = session.parent_dir,
+        .session_id = session.session_id,
         .created_at_ms = session.created_at_ms,
-        .updated_at_ms = ai.stream.nowMillis(),
-        .title = title,
-        .provider = session.provider.provider_name,
-        .model = session.provider.model_id,
-        .api = session.provider.api_tag,
+        .provider_name = session.provider.provider_name,
+        .model_id = session.provider.model_id,
+        .api_tag = session.provider.api_tag,
         .thinking_level = session.cfg.thinking.toString(),
+        .active_branch = "main",
     };
-    session_mod.save(session.allocator, session.io, parent, header, &session.transcript, &session.cost_state) catch |err| {
+    session_create.persistLive(&session.persist_writer.?, info, &session.transcript, &session.cost_state, reason) catch |err| {
         ai.log.log(.warn, "proxy", "session_save_failed", "id={s} error={s}", .{
             session.session_id,
             @errorName(err),
         });
     };
+}
+
+/// Called by the agent loop after each turn mutation, on its worker thread.
+/// The parent holds `run_mutex`, but does not inspect the transcript until it
+/// joins the worker, so the worker has exclusive access while persisting.
+fn persistTurnComplete(userdata: ?*anyopaque, transcript: *const agent.loop.Transcript) void {
+    const session: *Session = @ptrCast(@alignCast(userdata orelse return));
+    std.debug.assert(transcript == &session.transcript);
+    persistSession(session, .turn_complete);
 }
 
 /// v1.7.8 — find the most recent user-role message in the
@@ -3346,6 +3397,7 @@ fn runOneTurnInternal(
                 },
                 .system_prompt = session.system_prompt,
                 .tools = session.tools,
+                .active_tool_set = session.active_tool_set,
                 .registry = &session.registry,
                 .cancel = &session.cancel,
                 .guardrails = &session.guardrail_state,
@@ -3357,6 +3409,8 @@ fn runOneTurnInternal(
                 .max_full_tool_results = session.max_full_tool_results,
                 .offload_dir = offload_dir,
                 .cost_state = &session.cost_state,
+                .on_turn_complete = persistTurnComplete,
+                .on_turn_complete_userdata = @ptrCast(session),
                 .stop_requested_fn = proxyStopRequestedFn,
                 .max_turns = print_mode.resolveMaxTurnsFromMap(session.cfg, session.environ_map) orelse @as(u32, 100),
                 .stream_options = .{
@@ -3398,7 +3452,8 @@ fn runOneTurnInternal(
         .ch = &ch,
     };
     const worker = std.Thread.spawn(.{}, workerMain, .{worker_args}) catch return;
-    defer worker.join();
+    var worker_joined = false;
+    defer if (!worker_joined) worker.join();
 
     // v1.7.4 — keepalive thread: broadcasts a synthetic SSE
     // `ping` event every `keepalive_interval_ms` ms while the
@@ -3463,10 +3518,15 @@ fn runOneTurnInternal(
         ev.deinit(allocator);
     }
 
-    // v1.7.0 — auto-persist after each turn. Held under run_mutex
-    // (acquired by caller in `runPrompt`) so transcript can't
-    // mutate during the atomic write.
-    persistSession(session);
+    // The channel closes before the worker necessarily returns. Join before
+    // the final save so the worker's turn-complete persistence cannot race
+    // this read of the transcript or cost state.
+    worker.join();
+    worker_joined = true;
+
+    // Persist final messages and accounting at the prompt boundary.
+    // The caller still holds run_mutex; the worker has finished.
+    persistSession(session, .checkpoint);
 }
 
 // ─── §4.7 + v1.7.4: SSE keepalive ────────────────────────────────
@@ -3748,14 +3808,16 @@ fn respondRole(
     allocator: std.mem.Allocator,
 ) void {
     const sandboxed = role_mod.detectSandboxFromMap(session.environ_map);
-    // Collect extension tool names so the web UI tooltip shows
-    // them alongside the built-in core tools. This reflects exactly
-    // what the model sees — in --auto mode, filtered-out MCP tools
-    // are absent from session.tools and therefore absent from the
-    // tooltip.
+    // The registry includes unloaded tools; use the same snapshot as
+    // provider requests so the tooltip only lists advertised schemas.
+    const advertised = agent.loop.advertisedTools(allocator, io, session.active_tool_set, session.tools) catch {
+        sse_mod.respondStatus(stream, io, 500, "Internal Server Error");
+        return;
+    };
+    defer allocator.free(advertised);
     var ext_tool_names: std.ArrayList([]const u8) = .empty;
     defer ext_tool_names.deinit(allocator);
-    for (session.tools) |t| {
+    for (advertised) |t| {
         if (session.role_gate.set.allows(t.name)) continue;
         if (session.role_gate.set.isKnownButDisabled(t.name)) continue;
         ext_tool_names.append(allocator, t.name) catch {};
@@ -4458,7 +4520,7 @@ fn respondNewSession(
     session.run_mutex.lockUncancelable(io);
     defer session.run_mutex.unlock(io);
 
-    persistSession(session); // last save before swap
+    persistSession(session, .checkpoint); // last save before swap
     swapToFreshSession(session, null) catch {
         sse_mod.respondStatus(stream, io, 500, "Internal Server Error");
         return;
@@ -4632,22 +4694,24 @@ fn respondActivateSession(
         sse_mod.respondStatus(stream, io, 404, "Not Found");
         return;
     };
-    var loaded = session_mod.load(allocator, io, parent, id) catch {
-        sse_mod.respondStatus(stream, io, 404, "Not Found");
-        return;
-    };
+    if (!std.mem.eql(u8, session.session_id, id)) {
+        var loaded = session_mod.load(allocator, io, parent, id) catch {
+            sse_mod.respondStatus(stream, io, 404, "Not Found");
+            return;
+        };
 
-    // Save current before swapping out.
-    persistSession(session);
+        // Save current before swapping out.
+        persistSession(session, .checkpoint);
 
-    // Swap session state in place.
-    swapToLoadedSession(session, &loaded, id) catch {
-        loaded.deinit(allocator);
-        sse_mod.respondStatus(stream, io, 500, "Internal Server Error");
-        return;
-    };
+        // Swap session state in place.
+        swapToLoadedSession(session, &loaded, id) catch {
+            loaded.deinit(allocator);
+            sse_mod.respondStatus(stream, io, 500, "Internal Server Error");
+            return;
+        };
 
-    broadcastSessionSwitched(session, allocator);
+        broadcastSessionSwitched(session, allocator);
+    }
 
     const resp = std.fmt.allocPrint(
         allocator,
@@ -4802,8 +4866,11 @@ fn updateBashStateForSession(session: *Session) void {
 /// standalone task doesn't inherit the previous task's history, but
 /// nothing is loaded from or saved to disk.
 pub fn switchToTaskSession(session: *Session, key: []const u8) void {
+    // Keep the current workstream in memory so the checkpoint cadence
+    // carries across tasks in the same session.
+    if (std.mem.eql(u8, session.session_id, key)) return;
     // Persist the outgoing session before swapping it out.
-    persistSession(session);
+    persistSession(session, .checkpoint);
 
     // Try to load an existing session for this key. Both the "load
     // failed" and "no parent_dir" (ephemeral) cases fall through to
@@ -5575,7 +5642,8 @@ test "proxy: persistSession round-trips through readSessionHeader" {
 
     var session: Session = undefined;
     try initSessionForTestWithDir(&session, gpa, io, &cfg, &environ_map, base);
-    defer session.deinit();
+    var closed = false;
+    defer if (!closed) session.deinit();
 
     // Append a user message so the saved transcript isn't trivially empty.
     {
@@ -5583,7 +5651,8 @@ test "proxy: persistSession round-trips through readSessionHeader" {
         blocks[0] = .{ .text = .{ .text = try gpa.dupe(u8, "remembered") } };
         try session.transcript.append(.{ .role = .user, .content = blocks, .timestamp = 0 });
     }
-    persistSession(&session);
+    session.cost_state.total_api_duration_ms = 7;
+    persistSession(&session, .turn_complete);
 
     // Re-read the header from disk and confirm fields propagated.
     const sd = try std.fs.path.join(gpa, &.{ base, session.session_id });
@@ -5592,6 +5661,46 @@ test "proxy: persistSession round-trips through readSessionHeader" {
     defer session_mod.freeSessionHeader(gpa, header);
     try testing.expectEqualStrings(session.session_id, header.id);
     try testing.expect(std.mem.indexOf(u8, header.title, "remembered") != null);
+
+    session.deinit();
+    closed = true;
+    var transcript = try session_mod.readTranscript(gpa, io, sd);
+    defer transcript.deinit();
+    try testing.expectEqual(@as(u64, 7), transcript.cost_state.?.total_api_duration_ms);
+}
+
+test "proxy: completed prompt checkpoints costs before teardown and busy shutdown does not wait" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    var cfg = try cli_mod.parse(gpa, &.{"franky"});
+    defer cfg.deinit();
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var session: Session = undefined;
+    try initSessionForTestWithDir(&session, gpa, io, &cfg, &env, base);
+    defer session.deinit();
+
+    {
+        session.run_mutex.lockUncancelable(io);
+        defer session.run_mutex.unlock(io);
+        session.checkpointOnShutdown();
+        session.cost_state.total_lines_added = 7;
+        runOneTurn(&session, gpa, io, "remember this");
+    }
+
+    const dir = try std.fs.path.join(gpa, &.{ base, session.session_id });
+    defer gpa.free(dir);
+    var transcript = try session_mod.readTranscript(gpa, io, dir);
+    defer transcript.deinit();
+    const cost = transcript.cost_state orelse return error.MissingCostState;
+    try testing.expectEqual(@as(u64, 7), cost.total_lines_added);
 }
 
 test "proxy: respondSessionList enumerates persisted sessions" {
@@ -5618,7 +5727,7 @@ test "proxy: respondSessionList enumerates persisted sessions" {
         const blocks = try gpa.alloc(ai.types.ContentBlock, 1);
         blocks[0] = .{ .text = .{ .text = try gpa.dupe(u8, label) } };
         try s.transcript.append(.{ .role = .user, .content = blocks, .timestamp = 0 });
-        persistSession(&s);
+        persistSession(&s, .messages);
         s.deinit();
     }
 
@@ -7559,6 +7668,14 @@ test "proxy: subscriber slot leak fix - shutdown_on_close flag exists" {
 }
 
 test "proxy: initSession activates --mcp-code-mode (SDK + bridge + code_exec + system prompt)" {
+    try testProxyMcpMode(false);
+}
+
+test "proxy: initSession registers tool_search and activates a deferred MCP tool" {
+    try testProxyMcpMode(true);
+}
+
+fn testProxyMcpMode(search_enabled: bool) !void {
     var threaded = test_h.threadedIo();
     defer threaded.deinit();
     const io = threaded.io();
@@ -7577,15 +7694,17 @@ test "proxy: initSession activates --mcp-code-mode (SDK + bridge + code_exec + s
     const MockMcp = struct {
         srv: *std.Io.net.Server,
         io: std.Io,
+        skill_mode: bool = false,
 
         fn run(self: *@This()) void {
-            // discoverTools issues 3 HTTP POSTs: initialize, notifications/initialized, tools/list.
             const responses = [_][]const u8{
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mock\",\"version\":\"1.0\"}}}",
+                if (self.skill_mode) "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"tools\":{},\"resources\":{}},\"instructions\":\"Call sandbox_options first. Never put credentials in prompts.\"}}" else "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mock\",\"version\":\"1.0\"}}}",
                 "{}",
-                "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"get_ticket\",\"description\":\"Fetch ticket\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}}]}}",
+                if (self.skill_mode) "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"resources\":[{\"uri\":\"skill://start-sandbox/SKILL.md\",\"name\":\"start-sandbox\"},{\"uri\":\"skill://schedule-agent-run/SKILL.md\",\"name\":\"schedule-agent-run\"}]}}" else "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"get_ticket\",\"description\":\"Fetch ticket\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}}]}}",
+                if (self.skill_mode) "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"get_ticket\",\"description\":\"Fetch ticket\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}}]}}" else "",
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"contents\":[{\"uri\":\"skill://start-sandbox/SKILL.md\",\"text\":\"Dry run before sandbox_start.\"}]}}",
             };
-            for (responses) |body| {
+            for (responses[0..if (self.skill_mode) 5 else 3]) |body| {
                 var stream = self.srv.accept(self.io) catch return;
                 defer stream.close(self.io);
                 var rbuf: [4096]u8 = undefined;
@@ -7633,7 +7752,7 @@ test "proxy: initSession activates --mcp-code-mode (SDK + bridge + code_exec + s
         }
     };
 
-    var mock = MockMcp{ .srv = &mcp_srv, .io = io };
+    var mock = MockMcp{ .srv = &mcp_srv, .io = io, .skill_mode = search_enabled };
     const mock_thread = try std.Thread.spawn(.{}, MockMcp.run, .{&mock});
     defer {
         // Wake a blocked accept before joining if initialization failed
@@ -7678,6 +7797,7 @@ test "proxy: initSession activates --mcp-code-mode (SDK + bridge + code_exec + s
         "code",
         "--no-session",
         "--no-memory",
+        if (search_enabled) "--tool-search=on" else "--tool-search=off",
         "--mcp-configs",
         mcp_cfg_path,
     });
@@ -7687,13 +7807,40 @@ test "proxy: initSession activates --mcp-code-mode (SDK + bridge + code_exec + s
     defer env_map.deinit();
     try env_map.put("PWD", ws_root);
     // Also exercise FRANKY_MCP_CODE_MODE env fallback in proxy mode.
-    try env_map.put("FRANKY_MCP_CODE_MODE", "1");
+    if (!search_enabled) try env_map.put("FRANKY_MCP_CODE_MODE", "1");
 
     const env: std.process.Environ = .empty;
     var session: Session = undefined;
     try initSession(&session, gpa, io, env, &env_map, &cfg, &.{"franky"});
     defer session.deinit();
 
+    if (search_enabled) {
+        const active = session.active_tool_set orelse return error.MissingActiveToolSet;
+        const name = "mcp__tracker__get_ticket";
+        var search_tool: ?at.AgentTool = null;
+        for (session.tools) |t| {
+            if (std.mem.eql(u8, t.name, "tool_search")) search_tool = t;
+            if (std.mem.eql(u8, t.name, name)) try testing.expect(t.defer_loading);
+        }
+        try testing.expect(std.mem.indexOf(u8, session.system_prompt, name) != null);
+        try testing.expect(!active.contains(io, name));
+        const tool = search_tool orelse return error.MissingToolSearch;
+        var result = try tool.execute(&tool, gpa, io, "search", "{\"query\":\"select:mcp__tracker__get_ticket\"}", &session.cancel, .{});
+        defer result.deinit(gpa);
+        try testing.expect(!result.is_error);
+        try testing.expect(active.contains(io, name));
+        try testing.expect(std.mem.indexOf(u8, session.system_prompt, "Call sandbox_options first") != null);
+        const read_tool = for (session.tools) |t| {
+            if (std.mem.eql(u8, t.name, "mcp_read_skill")) break t;
+        } else return error.MissingSkillReader;
+        var read_result = try read_tool.execute(&read_tool, gpa, io, "read", "{\"server\":\"tracker\",\"uri\":\"skill://start-sandbox/SKILL.md\"}", &session.cancel, .{});
+        defer read_result.deinit(gpa);
+        try testing.expect(!read_result.is_error);
+        try testing.expectEqualStrings("Dry run before sandbox_start.\n", read_result.content[0].text.text);
+        return;
+    }
+
+    try testing.expect(session.mcp_client.?.prompt == null);
     try testing.expect(session.mcp_code_mode_active);
     try testing.expect(session.mcp_bridge != null);
     try testing.expect(session.mcp_code_exec_ctx != null);

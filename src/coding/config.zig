@@ -82,6 +82,7 @@ pub const ResolvedConfig = struct {
     faux_provider: *ai.providers.faux.FauxProvider,
 
     // ── Tool set (filtered by role + tools_filter, merged with extensions) ─
+    active_tool_set: ?*at.ActiveToolSet = null,
     tools: []const at.AgentTool,
 
     // ── Permission store ──────────────────────────────────────────
@@ -187,6 +188,11 @@ pub const ResolvedConfig = struct {
     /// True only when code mode successfully generated the SDK and
     /// installed `code_exec`; used to gate its system-prompt hint.
     mcp_code_mode_active: bool = false,
+    /// When true (via `--tool-search=on`), MCP tools (`mcp__*`) are
+    /// marked `defer_loading=true` and the `tool_search` tool is added
+    /// to the tool set. Deferred tool names appear in the system prompt;
+    /// the model loads them on demand via `tool_search`.
+    tool_search_enabled: bool = false,
 
     // ── Arena ────────────────────────────────────────────────────
     /// Everything that outlives `resolve()` is allocated on this arena.
@@ -195,6 +201,7 @@ pub const ResolvedConfig = struct {
     pub fn deinit(self: *ResolvedConfig) void {
         // Free arena-owned slices before deiniting arena.
         const a = self.arena.allocator();
+        if (self.active_tool_set) |active| active.deinit();
         // Tools slice is arena-allocated.
         // Bash state owns its cwd tracking etc.
         self.bash_state.deinit();
@@ -263,6 +270,10 @@ pub const ResolvedConfig = struct {
         if (self.model_id.len == 0) return error.UnresolvedConfig;
         // Registry must have at least the faux provider.
         if (self.registry.entries.items.len == 0) return error.UnresolvedConfig;
+        // tool-search and mcp-code-mode are mutually exclusive.
+        if (self.tool_search_enabled and self.mcp_code_mode_active) {
+            return error.UnresolvedConfig;
+        }
     }
 };
 
@@ -348,6 +359,11 @@ pub fn applyEnvOverrides(cfg: *cli_mod.Config, map: *const std.process.Environ.M
     {
         if (map.get("FRANKY_MCP_CODE_MODE")) |val| {
             if (!cfg.mcp_code_mode) cfg.mcp_code_mode = val.len > 0;
+        }
+    }
+    {
+        if (map.get("FRANKY_TOOL_SEARCH")) |val| {
+            if (!cfg.tool_search_explicit) cfg.tool_search = val.len > 0;
         }
     }
 }
@@ -1354,6 +1370,7 @@ pub fn resolve(
 
     // ── Step 1: Apply env-var overrides ──────────────────────────
     applyEnvOverrides(cfg, environ_map);
+    try validateToolSearchOptions(cfg);
 
     // ── Step 2: Load settings + apply profile overlays ───────────
     var settings = try loadSettings(allocator, io, environ_map);
@@ -1413,10 +1430,29 @@ pub fn resolve(
 
     // Faux provider seeding — use arena allocation so data survives resolve() return.
     if (std.mem.eql(u8, provider.provider_name, "faux")) {
-        const faux_reply = try std.fmt.allocPrint(a, "you said: {s}", .{cfg.prompt});
-        const faux_events = try a.alloc(ai.providers.faux.Event, 1);
-        faux_events[0] = .{ .text = .{ .text = faux_reply, .chunk_size = 8 } };
-        try faux_ptr.push(.{ .events = faux_events[0..] });
+        // Explicit scripts are a test surface for print-mode output contracts.
+        // Without them the historical prompt echo is byte-for-byte unchanged.
+        if (environ_map.get("FRANKY_FAUX_ERROR")) |message| {
+            const faux_events = try a.alloc(ai.providers.faux.Event, 1);
+            faux_events[0] = .{ .err = .{ .code = .internal, .message = message } };
+            try faux_ptr.push(.{ .events = faux_events[0..] });
+        } else if (environ_map.get("FRANKY_FAUX_TOOL_LOOP") != null) {
+            const faux_events = try a.alloc(ai.providers.faux.Event, 1);
+            faux_events[0] = .{ .tool_call = .{ .id = "faux-loop", .name = "unknown-tool", .args_json = "{}" } };
+            try faux_ptr.push(.{ .events = faux_events[0..] });
+        } else {
+            const faux_reply = environ_map.get("FRANKY_FAUX_RESPONSE") orelse try std.fmt.allocPrint(a, "you said: {s}", .{cfg.prompt});
+            const faux_events = try a.alloc(ai.providers.faux.Event, 2);
+            faux_events[0] = .{ .text = .{ .text = faux_reply, .chunk_size = 8 } };
+            faux_events[1] = .{ .usage = .{
+                .input = 20,
+                .output = 7,
+                .cache_read = 3,
+                .cache_write = 2,
+                .cost_output = 0.0105,
+            } };
+            try faux_ptr.push(.{ .events = faux_events[0..] });
+        }
     }
 
     // ── Step 7: Workspace + env policy ───────────────────────────
@@ -1684,6 +1720,9 @@ pub fn resolve(
         },
     ) catch null;
 
+    const search = try setupToolSearch(a, allocator, io, cfg, final_filtered, permission_store);
+    errdefer if (search.active) |active| active.deinit();
+
     return ResolvedConfig{
         .provider_name = provider.provider_name,
         .model_id = provider.model_id,
@@ -1703,7 +1742,8 @@ pub fn resolve(
         .max_full_tool_results = settings.max_full_tool_results orelse 0,
         .registry = reg,
         .faux_provider = faux_ptr,
-        .tools = final_filtered,
+        .active_tool_set = search.active,
+        .tools = search.tools,
         .permission_store = permission_store,
         .session_gates = session_gates,
         .preset_registry = preset_registry,
@@ -1746,6 +1786,7 @@ pub fn resolve(
         .mcp_code_exec_ctx = mcp_code_exec_ctx_ptr,
         .mcp_code_mode_active = mcp_bridge_ptr != null,
         .arena = arena,
+        .tool_search_enabled = cfg.tool_search,
     };
 }
 
@@ -1789,7 +1830,9 @@ pub fn setupMcpCodeMode(
         return tools;
     }
     const mcp_only = mcpToolsOnly(arena, tools);
-    if (mcp_only.len == 0) {
+    var has_skill_reader = false;
+    for (tools) |t| if (std.mem.eql(u8, t.name, "mcp_read_skill")) { has_skill_reader = true; };
+    if (mcp_only.len == 0 and !has_skill_reader) {
         ai.log.log(.warn, "mcp-code", "resolve", "--mcp-code-mode set but no MCP tools discovered; ignoring", .{});
         return tools;
     }
@@ -1813,6 +1856,10 @@ pub fn setupMcpCodeMode(
         return tools;
     };
     errdefer bridge.deinitSelf();
+    for (tools) |t| if (std.mem.eql(u8, t.name, "mcp_read_skill")) {
+        const client: *mcp_mod.McpClient = @ptrCast(@alignCast(t.ctx orelse continue));
+        bridge.mcp_client = client;
+    };
     for (mcp_only) |t| {
         const ctx: *mcp_mod.McpToolCtx = @ptrCast(@alignCast(t.ctx orelse continue));
         bridge.registerTool(ctx) catch {};
@@ -1854,6 +1901,53 @@ pub fn setupMcpCodeMode(
     out[stripped.len] = tools_mod.code_exec.toolWithCtx(ce_ctx);
     ai.log.log(.info, "mcp-code", "resolve", "code mode active: {d} MCP server(s) via SDK + code_exec", .{servers});
     return out;
+}
+
+pub fn validateToolSearchOptions(cfg: *const cli_mod.Config) !void {
+    if (cfg.tool_search and cfg.mcp_code_mode) {
+        ai.log.log(.err, "tool-search", "setup", "--tool-search=on cannot be combined with --mcp-code-mode", .{});
+        return error.ConflictingMcpModes;
+    }
+}
+
+/// Configure search after discovery and filtering. Copy the tool list so
+/// callers can give subagents the original, unmodified tools.
+pub fn setupToolSearch(
+    arena: std.mem.Allocator,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cfg: *const cli_mod.Config,
+    tools: []const at.AgentTool,
+    store: *const permissions_mod.Store,
+) !struct { tools: []const at.AgentTool, active: ?*at.ActiveToolSet = null } {
+    if (!cfg.tool_search or cfg.mcp_code_mode or
+        permissions_mod.Store.autoSetMatches(&store.deny_tools, "tool_search", "{}")) return .{ .tools = tools };
+
+    const combined = try arena.alloc(at.AgentTool, tools.len + 1);
+    var deferred: std.ArrayList(at.AgentTool) = .empty;
+    var count: usize = 0;
+    for (tools) |original| {
+        var t = original;
+        if (isMcpToolName(t.name)) {
+            if (permissions_mod.Store.autoSetMatches(&store.deny_tools, t.name, "{}") or
+                (store.auto_enabled and permissions_mod.Store.autoSetMatches(&store.auto_hard_deny, t.name, "{}"))) continue;
+            t.defer_loading = true;
+            try deferred.append(arena, t);
+        }
+        combined[count] = t;
+        count += 1;
+    }
+    if (deferred.items.len == 0) {
+        ai.log.log(.info, "tool-search", "setup", "no eligible MCP tools; tool_search not registered", .{});
+        return .{ .tools = combined[0..count] };
+    }
+    const active = try arena.create(at.ActiveToolSet);
+    active.* = at.ActiveToolSet.init(allocator);
+    const ctx = try arena.create(tools_mod.tool_search.ToolSearchCtx);
+    ctx.* = .{ .active_tool_set = active, .deferred_tools = deferred.items, .io = io };
+    combined[count] = tools_mod.tool_search.toolWithCtx(ctx);
+    ai.log.log(.info, "tool-search", "setup", "registered tool_search for {d} deferred MCP tools", .{deferred.items.len});
+    return .{ .tools = combined[0 .. count + 1], .active = active };
 }
 
 /// True when a tool name carries the `mcp__<server>__<tool>` namespace.
@@ -1965,15 +2059,12 @@ pub fn discoverMcpTools(
     };
     mcp_client_ptr.* = mcp_client;
 
-    if (mcp_tools.len == 0) {
-        ai.log.log(.warn, "mcp", "discover", "no MCP tools discovered from {d} server(s)", .{mcp_servers.len});
-        return base_tools;
-    }
-
     ai.log.log(.info, "mcp", "discover", "discovered {d} MCP tools from {d} server(s)", .{ mcp_tools.len, mcp_servers.len });
-    const combined = try arena.alloc(at.AgentTool, base_tools.len + mcp_tools.len);
+    const extra: usize = if (mcp_client.skills.len > 0) 1 else 0;
+    const combined = try arena.alloc(at.AgentTool, base_tools.len + mcp_tools.len + extra);
     @memcpy(combined[0..base_tools.len], base_tools);
-    @memcpy(combined[base_tools.len..], mcp_tools);
+    @memcpy(combined[base_tools.len .. base_tools.len + mcp_tools.len], mcp_tools);
+    if (extra == 1) combined[combined.len - 1] = tools_mod.mcp_read_skill.toolWithCtx(mcp_client);
     return combined;
 }
 

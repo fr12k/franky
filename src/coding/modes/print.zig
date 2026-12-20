@@ -2,7 +2,7 @@
 //!
 //! Non-interactive driver:
 //!   - Assistant text streams to stdout.
-//!   - Tool-call metadata, agent errors, and session info go to stderr.
+//!   - Tool-call metadata and session info go to stderr; fatal errors also appear on stdout.
 //!   - Exit 0 on normal stop, 1 on agent error, 2 on CLI error.
 //!
 //! Provider selection: --provider explicitly, otherwise `anthropic` if an
@@ -33,6 +33,7 @@ const skills_mod = franky.coding.skills;
 const instructions_mod = franky.coding.instructions;
 const config_mod = franky.coding.config.resolver;
 const session_create = franky.coding.session.create;
+const persistence_mod = @import("../session/persistence.zig");
 const sse_mod = @import("../sse.zig");
 const orchestrator = franky.coding.orchestrator;
 
@@ -84,6 +85,8 @@ pub fn run(
     var cfg = cli_mod.parse(allocator, argv) catch |e| switch (e) {
         error.MissingValue => return exitWithMessage(io, "missing value for flag; see --help\n", 2),
         error.UnknownMode => return exitWithMessage(io, "unknown --mode value; use print, rpc, or proxy\n", 2),
+        error.UnknownOutputFormat => return exitWithMessage(io, "unknown --output-format value; use text or json\n", 2),
+        error.InvalidToolSearch => return exitWithMessage(io, "invalid --tool-search value; use on or off\n", 2),
         error.UnknownThinkingLevel => return exitWithMessage(io, "unknown --thinking value; use off|minimal|low|medium|high|xhigh\n", 2),
         else => |err| return err,
     };
@@ -106,6 +109,7 @@ pub fn run(
             },
             error.MalformedProfile => return exitWithMessage(io, "malformed profile in settings.json\n", 2),
             error.UnknownMode => return exitWithMessage(io, "profile contains unknown mode\n", 2),
+            error.UnknownOutputFormat => return exitWithMessage(io, "profile contains unknown output format\n", 2),
             error.UnknownThinkingLevel => return exitWithMessage(io, "profile contains unknown thinking level\n", 2),
             else => |err| return err,
         };
@@ -225,6 +229,11 @@ fn runPrint(
     // ── Session / transcript ───────────────────────────────────────
     var session_state = try SessionState.init(allocator, io, environ, cfg);
     defer session_state.deinit(allocator);
+    if (resolved.mcp_bridge) |b| b.ccr_store = session_state.ccr_ctx.store;
+    defer if (resolved.mcp_bridge) |b| {
+        b.deinitSelf();
+        resolved.mcp_bridge = null;
+    };
 
     // v3.0 — wire the session's CCR context (store + stats) into the ccr_retrieve tool
     for (resolved.tools, 0..) |t, i| {
@@ -334,6 +343,8 @@ fn runPrint(
         image_blocks.clearRetainingCapacity();
     }
 
+    const agent_started_ms = ai.stream.nowMillis();
+
     // ── Agent loop ─────────────────────────────────────────────────
     // v3.2 — recall memory context (L1) from previous sessions
     // before building the system prompt. The recalled block is injected
@@ -353,8 +364,18 @@ fn runPrint(
     } else if (cfg.memory_enabled) {
         cfg.memory_enabled = false;
     }
-    const system_prompt = try buildSystemPromptIo(allocator, io, environ, environ_map, cfg, memory_context, resolved.mcp_code_mode_active);
-    defer allocator.free(system_prompt);
+    var base_prompt = try buildSystemPromptIo(allocator, io, environ, environ_map, cfg, memory_context, resolved.mcp_code_mode_active);
+    defer allocator.free(base_prompt);
+    if (resolved.mcp_client) |client| if (client.prompt) |section| {
+        const next = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_prompt, section });
+        allocator.free(base_prompt);
+        base_prompt = next;
+    };
+    const system_prompt = if (resolved.active_tool_set != null)
+        try tools_mod.tool_search.appendDeferredNames(allocator, base_prompt, resolved.tools)
+    else
+        base_prompt;
+    defer if (resolved.active_tool_set != null) allocator.free(system_prompt);
 
     const model: ai.types.Model = .{
         .id = resolved.model_id,
@@ -397,11 +418,29 @@ fn runPrint(
     // Wire the shared client into the subagent Ctx so spawned subagents
     // reuse it instead of creating their own.
     resolved.subagent_ctx.http_client = &shared_http_client;
+    resolved.subagent_ctx.mcp_client = resolved.mcp_client;
+
+    var persist_ctx: PersistCtx = .{
+        .writer = persistence_mod.IncrementalSave.init(allocator, io),
+        .info = .{
+            .parent_dir = session_state.parent_dir,
+            .session_id = session_state.session_id,
+            .created_at_ms = session_state.created_at_ms,
+            .provider_name = resolved.provider_name,
+            .model_id = resolved.model_id,
+            .api_tag = resolved.api_tag,
+            .thinking_level = cfg.thinking.toString(),
+            .active_branch = session_state.tree.active,
+        },
+        .cost_state = &session_state.cost_state,
+    };
+    defer persist_ctx.writer.deinit();
 
     var loop_cfg: agent.loop.Config = .{
         .model = model,
         .system_prompt = system_prompt,
         .tools = resolved.tools,
+        .active_tool_set = resolved.active_tool_set,
         .registry = &resolved.registry,
         .cancel = &cancel,
         .guardrails = resolved.guardrail_state,
@@ -410,6 +449,8 @@ fn runPrint(
         .max_full_tool_results = resolved.max_full_tool_results,
         .offload_dir = offload_dir_path,
         .cost_state = &session_state.cost_state,
+        .on_turn_complete = PersistCtx.onTurnComplete,
+        .on_turn_complete_userdata = &persist_ctx,
         .hook_userdata = @ptrCast(resolved.session_gates),
         .role_denied = permissions_mod.SessionGates.roleDenied,
         .before_tool_call = permissions_mod.SessionGates.beforeToolCall,
@@ -442,7 +483,8 @@ fn runPrint(
         .ch = &ch,
     };
     const worker = try std.Thread.spawn(.{}, workerMain, .{worker_args});
-    defer worker.join();
+    var worker_joined = false;
+    defer if (!worker_joined) worker.join();
 
     // ── Optional orchestrator registration ──────────────────────────
     //
@@ -558,10 +600,16 @@ fn runPrint(
     }
 
     var saw_error = false;
+    var error_message: ?[]const u8 = null;
+    defer if (error_message) |message| allocator.free(message);
+    var max_turns_exceeded = false;
+    var num_turns: u32 = 0;
     while (ch.next(io)) |ev| {
         switch (ev) {
             .message_update => |u| switch (u) {
-                .text => |t| stdout.interface.writeAll(t.delta) catch {},
+                .text => |t| if (cfg.output_format == .text) {
+                    stdout.interface.writeAll(t.delta) catch {};
+                },
                 else => {},
             },
             .tool_execution_start => |s| {
@@ -570,11 +618,22 @@ fn runPrint(
             .tool_execution_end => |e| {
                 ai.log.log(.info, "tool", "end", "id={s} is_error={}", .{ e.call_id, e.result.is_error });
             },
+            .turn_start => num_turns += 1,
             .agent_error => |details| {
-                saw_error = true;
                 ai.log.log(.err, "agent", "error", "code={s} message={s}", .{ details.code.toString(), details.message });
+                if (details.is_fatal) {
+                    saw_error = true;
+                    max_turns_exceeded = details.code == .max_turns_exceeded;
+                    if (cfg.output_format == .text) {
+                        stdout.interface.print("\nError ({s}): {s}\n", .{ details.code.toString(), details.message }) catch {};
+                        stdout.interface.flush() catch {};
+                    } else {
+                        if (error_message) |message| allocator.free(message);
+                        error_message = allocator.dupe(u8, details.message) catch null;
+                    }
+                }
             },
-            .turn_end => {
+            .turn_end => if (cfg.output_format == .text) {
                 stdout.interface.writeAll("\n") catch {};
                 stdout.interface.flush() catch {};
             },
@@ -592,27 +651,120 @@ fn runPrint(
 
     stdout.interface.flush() catch {};
 
-    // ── Persist session ───────────────────────────────────────────
-    if (!cfg.no_session) {
-        session_state.persist(allocator, io, .{
-            .provider_name = resolved.provider_name,
-            .api_tag = resolved.api_tag,
-            .model_id = resolved.model_id,
-            .api_key = resolved.api_key,
-            .auth_token = resolved.auth_token,
-            .base_url = resolved.base_url,
-            .context_window = resolved.context_window,
-            .max_output = resolved.max_output,
-            .capabilities = resolved.capabilities,
-        }, cfg) catch |err| {
-            ai.log.log(.err, "session", "persist_failed", "error={s}", .{@errorName(err)});
-        };
+    // Join before reading the final transcript or reusing the worker's writer.
+    worker.join();
+    worker_joined = true;
+
+    // Capture any partial turn left behind on error, then save branch metadata
+    // without rewriting the active transcript.
+    persist_ctx.persist(&session_state.transcript, .checkpoint);
+    if (session_state.parent_dir != null) {
+        session_state.persistBranches(allocator, io);
     }
 
-    if (saw_error) std.process.exit(1);
+    if (cfg.output_format == .json) {
+        try writePrintResult(
+            allocator,
+            &stdout.interface,
+            &session_state.transcript,
+            &session_state.cost_state,
+            if (cfg.no_session) "" else session_state.id(),
+            resolved.model_id,
+            if (max_turns_exceeded) "error_max_turns" else if (saw_error) "error_during_execution" else "success",
+            error_message,
+            num_turns,
+            elapsedMillis(agent_started_ms),
+        );
+    }
+
+    if (saw_error) {
+        // process.exit bypasses defers.
+        persist_ctx.writer.deinit();
+        if (error_message) |message| allocator.free(message);
+        std.process.exit(1);
+    }
+}
+
+fn elapsedMillis(started_ms: i64) u64 {
+    return @intCast(@max(0, ai.stream.nowMillis() - started_ms));
+}
+
+/// Serialize the final result after session persistence. All dynamic text is
+/// escaped by std.json, including model output containing arbitrary Unicode.
+fn writePrintResult(
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    transcript: *const agent.loop.Transcript,
+    cost_state: *const ai.types.CostState,
+    session_id: []const u8,
+    model_id: []const u8,
+    subtype: []const u8,
+    error_message: ?[]const u8,
+    num_turns: u32,
+    duration_ms: u64,
+) !void {
+    var usage = try persistence_mod.aggregateTranscriptUsage(allocator, transcript);
+    defer usage.deinit(allocator);
+    const result = try lastAssistantText(allocator, transcript);
+    defer allocator.free(result);
+    const envelope: persistence_mod.PrintResultEnvelope = .{
+        .subtype = subtype,
+        .is_error = !std.mem.eql(u8, subtype, "success"),
+        .result = result,
+        .error_message = error_message,
+        .session_id = session_id,
+        .num_turns = num_turns,
+        .duration_ms = duration_ms,
+        .duration_api_ms = cost_state.total_api_duration_ms,
+        .total_cost_usd = usage.total_cost_usd,
+        .has_unknown_cost = usage.has_unknown_cost,
+        .usage = usage.totals,
+        .model = model_id,
+    };
+    const json = try std.json.Stringify.valueAlloc(allocator, envelope, .{
+        .emit_null_optional_fields = false,
+    });
+    defer allocator.free(json);
+    try writer.writeAll(json);
+    try writer.writeByte('\n');
+    try writer.flush();
+}
+
+fn lastAssistantText(allocator: std.mem.Allocator, transcript: *const agent.loop.Transcript) ![]u8 {
+    var i = transcript.messages.items.len;
+    while (i > 0) {
+        i -= 1;
+        const message = transcript.messages.items[i];
+        if (message.role != .assistant) continue;
+        var text: std.ArrayList(u8) = .empty;
+        errdefer text.deinit(allocator);
+        for (message.content) |block| switch (block) {
+            .text => |t| try text.appendSlice(allocator, t.text),
+            else => {},
+        };
+        return text.toOwnedSlice(allocator);
+    }
+    return allocator.dupe(u8, "");
 }
 
 // ─── agent-loop worker thread ─────────────────────────────────────
+
+const PersistCtx = struct {
+    writer: persistence_mod.IncrementalSave,
+    info: session_create.PersistInfo,
+    cost_state: *const ai.types.CostState,
+
+    fn onTurnComplete(userdata: ?*anyopaque, transcript: *const agent.loop.Transcript) void {
+        const self: *PersistCtx = @ptrCast(@alignCast(userdata orelse return));
+        self.persist(transcript, .turn_complete);
+    }
+
+    fn persist(self: *PersistCtx, transcript: *const agent.loop.Transcript, reason: persistence_mod.IncrementalSave.SaveReason) void {
+        session_create.persistLive(&self.writer, self.info, transcript, self.cost_state, reason) catch |err| {
+            ai.log.log(.err, "session", "persist_failed", "error={s}", .{@errorName(err)});
+        };
+    }
+};
 
 const WorkerArgs = struct {
     allocator: std.mem.Allocator,

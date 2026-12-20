@@ -3328,8 +3328,8 @@ function highlightCodeBlocks(container) {
     // localStorage-only so this is synchronous + instant.
     loadHistory();
 
-    // One-shot fetch at boot — role is bound at session init
-    // server-side and never changes for the proxy's lifetime.
+    // The role is fixed, but deferred tools can become available mid-session.
+    document.getElementById('role-pill')?.addEventListener('pointerenter', loadRole);
     async function loadRole() {
         const el = document.getElementById('role-pill');
         const labelEl = document.getElementById('role-label');

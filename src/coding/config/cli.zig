@@ -25,6 +25,16 @@ const std = @import("std");
 const types = @import("../../ai/types.zig");
 
 pub const Mode = enum { print, rpc, proxy, worker };
+pub const OutputFormat = enum {
+    text,
+    json,
+
+    pub fn fromString(s: []const u8) ?OutputFormat {
+        if (std.mem.eql(u8, s, "text")) return .text;
+        if (std.mem.eql(u8, s, "json")) return .json;
+        return null;
+    }
+};
 
 pub const Config = struct {
     provider: ?[]const u8 = null,
@@ -102,6 +112,10 @@ pub const Config = struct {
     resume_id: ?[]const u8 = null,
     no_session: bool = false,
     mode: Mode = .print,
+    output_format: OutputFormat = .text,
+    /// Distinguishes the default from an explicit `--output-format text`,
+    /// which must override a profile's JSON setting.
+    output_format_explicit: bool = false,
     verbose: bool = false,
     show_help: bool = false,
     show_version: bool = false,
@@ -283,6 +297,12 @@ pub const Config = struct {
     /// the context window. Requires `--role code` or `--role full`.
     /// Env fallback: `FRANKY_MCP_CODE_MODE` (any non-empty value).
     mcp_code_mode: bool = false,
+    /// `--tool-search=on|off` — when `on`, MCP tools (`mcp__*`) are
+    /// deferred and listed by name only in the system prompt; the model
+    /// loads them on demand via `tool_search`. Default `off`.
+    /// Env fallback: `FRANKY_TOOL_SEARCH` (any non-empty value).
+    tool_search: bool = false,
+    tool_search_explicit: bool = false,
 
     /// `--autocontinue` — when the model stops (after tool calls or a
     /// text-only turn) without calling `finish_task`, inject a user
@@ -377,7 +397,9 @@ pub const Config = struct {
 pub const ParseError = error{
     MissingValue,
     UnknownMode,
+    UnknownOutputFormat,
     UnknownThinkingLevel,
+    InvalidToolSearch,
 } || std.mem.Allocator.Error;
 
 /// Parse argv[1..] into a Config. argv[0] (program name) is ignored.
@@ -671,6 +693,19 @@ fn applyValuedFlag(cfg: *Config, name: []const u8, inline_value: ?[]const u8, i:
         cfg.log_file = try a.dupe(u8, try takeValue(argv, i, inline_value));
     } else if (std.mem.eql(u8, name, "--http-trace-dir")) {
         cfg.http_trace_dir = try a.dupe(u8, try takeValue(argv, i, inline_value));
+    } else if (std.mem.eql(u8, name, "--tool-search")) {
+        const value = inline_value orelse blk: {
+            if (i.* + 1 < argv.len) {
+                const next = argv[i.* + 1];
+                if (std.mem.eql(u8, next, "on") or std.mem.eql(u8, next, "off")) {
+                    i.* += 1;
+                    break :blk next;
+                }
+            }
+            break :blk "on";
+        };
+        cfg.tool_search = if (std.mem.eql(u8, value, "on")) true else if (std.mem.eql(u8, value, "off")) false else return error.InvalidToolSearch;
+        cfg.tool_search_explicit = true;
     } else if (std.mem.eql(u8, name, "--profile")) {
         cfg.profile = try a.dupe(u8, try takeValue(argv, i, inline_value));
     } else if (std.mem.eql(u8, name, "--session")) {
@@ -766,11 +801,11 @@ fn applyValuedFlag(cfg: *Config, name: []const u8, inline_value: ?[]const u8, i:
         }
     } else if (std.mem.eql(u8, name, "--mode")) {
         const v = try takeValue(argv, i, inline_value);
-        if (std.mem.eql(u8, v, "print")) cfg.mode = .print
-        else if (std.mem.eql(u8, v, "rpc")) cfg.mode = .rpc
-        else if (std.mem.eql(u8, v, "proxy")) cfg.mode = .proxy
-        else if (std.mem.eql(u8, v, "worker")) cfg.mode = .worker
-        else return error.UnknownMode;
+        if (std.mem.eql(u8, v, "print")) cfg.mode = .print else if (std.mem.eql(u8, v, "rpc")) cfg.mode = .rpc else if (std.mem.eql(u8, v, "proxy")) cfg.mode = .proxy else if (std.mem.eql(u8, v, "worker")) cfg.mode = .worker else return error.UnknownMode;
+    } else if (std.mem.eql(u8, name, "--output-format")) {
+        const v = try takeValue(argv, i, inline_value);
+        cfg.output_format = OutputFormat.fromString(v) orelse return error.UnknownOutputFormat;
+        cfg.output_format_explicit = true;
     } else if (std.mem.eql(u8, name, "--image-stdin-mime")) {
         cfg.image_stdin_mime = try a.dupe(u8, try takeValue(argv, i, inline_value));
     } else {
@@ -829,6 +864,7 @@ pub const usage_text: []const u8 =
     \\  --resume ID                  Resume a prior session (implies --session)
     \\  --no-session                 Do not persist this run
     \\  --mode MODE                  print | rpc | proxy
+    \\  --output-format FORMAT       Print-mode stdout: text | json [default: text]
     \\  --proxy-port N               TCP port for --mode proxy (§4.7) [default: 8787]
     \\  --continue                   Resume the most-recent session in session-dir
     \\  --fork NAME                  Fork a new branch at the current head (§5.1)
@@ -881,6 +917,9 @@ pub const usage_text: []const u8 =
     \\                               instead of raw mcp__* schemas. Keeps large
     \\                               payloads out of the context window. Requires
     \\                               --role code or full. Env: FRANKY_MCP_CODE_MODE.
+    \\  --tool-search[=on|off]       Load MCP schemas on demand (default off; print/proxy)
+    \\                               Also accepts a space before on/off; bare means on.
+    \\                               Env fallback: FRANKY_TOOL_SEARCH.
     \\  --memory                     Enable persistent memory tools (default on)
     \\  --no-memory                  Disable persistent memory tools
     \\  --memory-nudge               Nudge agent to save memory before finish_task (default on)
@@ -928,13 +967,35 @@ test "parse: bare prompt" {
     try testing.expect(!cfg.no_session);
 }
 
+test "parse: tool search consumes space-separated on/off" {
+    for ([_][]const u8{ "on", "off" }, [_]bool{ true, false }) |value, enabled| {
+        var cfg = try parse(testing.allocator, &.{ "franky", "--tool-search", value, "hello" });
+        defer cfg.deinit();
+        try testing.expectEqual(enabled, cfg.tool_search);
+        try testing.expect(cfg.tool_search_explicit);
+        try testing.expectEqualStrings("hello", cfg.prompt);
+    }
+}
+
+test "parse: bare tool search preserves the prompt" {
+    var cfg = try parse(testing.allocator, &.{ "franky", "--tool-search", "hello", "world" });
+    defer cfg.deinit();
+    try testing.expect(cfg.tool_search);
+    try testing.expect(cfg.tool_search_explicit);
+    try testing.expectEqualStrings("hello world", cfg.prompt);
+}
+
 test "parse: flags with values" {
     var cfg = try parse(testing.allocator, &.{
         "franky",
-        "--provider", "anthropic",
-        "--model",    "claude-sonnet-4-20250514",
-        "--api-key",  "sk-test",
-        "--thinking", "high",
+        "--provider",
+        "anthropic",
+        "--model",
+        "claude-sonnet-4-20250514",
+        "--api-key",
+        "sk-test",
+        "--thinking",
+        "high",
         "tell me a joke",
     });
     defer cfg.deinit();
@@ -961,9 +1022,12 @@ test "parse: inline --name=value" {
 test "parse: --base-url + --provider gateway" {
     var cfg = try parse(testing.allocator, &.{
         "franky",
-        "--provider",  "gateway",
-        "--base-url",  "http://localhost:11434/v1/chat/completions",
-        "--model",     "llama3.2",
+        "--provider",
+        "gateway",
+        "--base-url",
+        "http://localhost:11434/v1/chat/completions",
+        "--model",
+        "llama3.2",
         "hello",
     });
     defer cfg.deinit();
@@ -976,8 +1040,10 @@ test "parse: no-session + resume + session-dir" {
     var cfg = try parse(testing.allocator, &.{
         "franky",
         "--no-session",
-        "--session-dir", "/tmp/s",
-        "--resume",      "01J",
+        "--session-dir",
+        "/tmp/s",
+        "--resume",
+        "01J",
     });
     defer cfg.deinit();
     try testing.expect(cfg.no_session);
@@ -993,6 +1059,22 @@ test "parse: help and version" {
     var cfg2 = try parse(testing.allocator, &.{ "franky", "--version" });
     defer cfg2.deinit();
     try testing.expect(cfg2.show_version);
+}
+
+test "parse: output format defaults to text and rejects unknown values" {
+    var cfg = try parse(testing.allocator, &.{"franky"});
+    defer cfg.deinit();
+    try testing.expectEqual(OutputFormat.text, cfg.output_format);
+
+    var json_cfg = try parse(testing.allocator, &.{ "franky", "--output-format=json" });
+    defer json_cfg.deinit();
+    try testing.expectEqual(OutputFormat.json, json_cfg.output_format);
+    try testing.expect(json_cfg.output_format_explicit);
+
+    try testing.expectError(
+        error.UnknownOutputFormat,
+        parse(testing.allocator, &.{ "franky", "--output-format", "yaml" }),
+    );
 }
 
 test "parse: unknown thinking level errors" {
@@ -1022,10 +1104,13 @@ test "parse: --continue sets the flag" {
 test "parse: --image repeatable + --force-image + --image-stdin" {
     var cfg = try parse(testing.allocator, &.{
         "franky",
-        "--image", "/a.png",
-        "--image", "/b.jpg",
+        "--image",
+        "/a.png",
+        "--image",
+        "/b.jpg",
         "--image-stdin",
-        "--image-stdin-mime", "image/jpeg",
+        "--image-stdin-mime",
+        "image/jpeg",
         "--force-image",
         "look",
     });
@@ -1055,7 +1140,8 @@ test "parse: --fork captures the branch name" {
 test "parse: --export + --offline combined" {
     var cfg = try parse(testing.allocator, &.{
         "franky",
-        "--export", "markdown",
+        "--export",
+        "markdown",
         "--offline",
     });
     defer cfg.deinit();
@@ -1066,10 +1152,14 @@ test "parse: --export + --offline combined" {
 test "parse: --tools + --skills + --prompts-dir + --extensions" {
     var cfg = try parse(testing.allocator, &.{
         "franky",
-        "--tools",       "read,grep",
-        "--skills",      "/tmp/skills",
-        "--prompts-dir", "/tmp/prompts",
-        "--extensions",  "fmt,linter",
+        "--tools",
+        "read,grep",
+        "--skills",
+        "/tmp/skills",
+        "--prompts-dir",
+        "/tmp/prompts",
+        "--extensions",
+        "fmt,linter",
     });
     defer cfg.deinit();
     try testing.expectEqualStrings("read,grep", cfg.tools_filter.?);
@@ -1083,8 +1173,10 @@ test "parse: --prompts toggle + --yes + --allow-tools / --deny-tools" {
         "franky",
         "--prompts",
         "-y",
-        "--allow-tools", "read,bash:git",
-        "--deny-tools",  "bash:rm",
+        "--allow-tools",
+        "read,bash:git",
+        "--deny-tools",
+        "bash:rm",
     });
     defer cfg.deinit();
     try testing.expect(cfg.prompts);

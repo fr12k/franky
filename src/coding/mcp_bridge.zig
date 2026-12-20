@@ -69,6 +69,8 @@ pub const McpBridge = struct {
     allocator: std.mem.Allocator,
     /// Stable allocator used by all accept-thread work; must outlive the session.
     io_allocator: std.mem.Allocator,
+    ccr_store: ?*@import("session/ccr_store.zig").CcrSessionStore = null,
+    mcp_client: ?*const mcp_client.McpClient = null,
     socket_path: []u8,
     token_hex: []u8,
     token_raw: [32]u8,
@@ -262,6 +264,10 @@ pub const McpBridge = struct {
 
     /// Parse + authorize + route one request frame. Returns an owned JSON
     /// response line (without trailing newline).
+    pub fn dispatchForTest(self: *McpBridge, io: std.Io, line: []const u8) ![]u8 {
+        return self.dispatch(io, line);
+    }
+
     fn dispatch(self: *McpBridge, io: std.Io, line: []const u8) ![]u8 {
         var parsed = std.json.parseFromSlice(std.json.Value, self.io_allocator, line, .{}) catch
             return try self.errorJson("invalid json");
@@ -281,6 +287,30 @@ pub const McpBridge = struct {
         if (obj.get("args")) |a| jh.renderJson(&args_buf, self.io_allocator, a) catch {};
         defer args_buf.deinit(self.io_allocator);
         const args: []const u8 = if (args_buf.items.len > 0) args_buf.items else "{}";
+
+        if (self.mcp_client) |client| {
+            if (obj.get("method")) |method| if (method == .string and std.mem.eql(u8, method.string, "resources/read")) {
+                const uri = if (obj.get("uri")) |v| (if (v == .string) v.string else "") else "";
+                if (self.permission_store) |store| {
+                    var check_args: std.ArrayList(u8) = .empty;
+                    defer check_args.deinit(self.io_allocator);
+                    try check_args.appendSlice(self.io_allocator, "{\"server\":");
+                    try jh.appendJsonStr(&check_args, self.io_allocator, server);
+                    try check_args.appendSlice(self.io_allocator, ",\"uri\":");
+                    try jh.appendJsonStr(&check_args, self.io_allocator, uri);
+                    try check_args.appendSlice(self.io_allocator, "}");
+                    const dd = store.checkDetailed("mcp_read_skill", check_args.items);
+                    if (dd.decision != .auto_allow) return try self.errorJson("skill read requires approval; allow mcp_read_skill via --allow-tools before running");
+                }
+                var read_cancel: ai.stream.Cancel = .{};
+                var result = try mcp_client.readSkillWithCcr(self.io_allocator, io, client.skills, server, uri, &read_cancel, self.ccr_store);
+                defer result.deinit(self.io_allocator);
+                var payload: std.ArrayList(u8) = .empty;
+                defer payload.deinit(self.io_allocator);
+                try resultToJson(&payload, self.io_allocator, result);
+                return try std.fmt.allocPrint(self.io_allocator, "{{\"result\":{s}}}", .{payload.items});
+            };
+        }
 
         const ns_name = try std.fmt.allocPrint(self.io_allocator, "mcp__{s}__{s}", .{ server, tool });
         defer self.io_allocator.free(ns_name);
@@ -479,4 +509,21 @@ test "stats aggregate across calls" {
     try testing.expectEqual(@as(u64, 3), s.calls);
     try testing.expectEqual(@as(u64, 1), s.errors);
     try testing.expectEqual(@as(u64, 340), s.bytes);
+}
+
+test "skill resource bridge requires exact catalog URI" {
+    var threaded = @import("../test_helpers.zig").threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    const bridge = try McpBridge.init(gpa, io, null, gpa);
+    defer bridge.deinit(io);
+    var client: mcp_client.McpClient = .{ .arena = gpa };
+    bridge.mcp_client = &client;
+    // As with tools/call, a null store means permissions are disabled.
+    const request = try std.fmt.allocPrint(gpa, "{{\"token\":\"{s}\",\"server\":\"cowork\",\"method\":\"resources/read\",\"uri\":\"skill://missing/SKILL.md\"}}", .{bridge.token_hex});
+    defer gpa.free(request);
+    const response = try bridge.dispatchForTest(io, request);
+    defer gpa.free(response);
+    try testing.expect(std.mem.indexOf(u8, response, "unknown_skill") != null);
 }

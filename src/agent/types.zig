@@ -182,6 +182,15 @@ pub const AgentTool = struct {
     /// is enabled. Use this for tools whose output must remain intact for
     /// the LLM to verify its own actions (e.g. edit/write confirmations).
     skip_compression: bool = false,
+    /// When true, this tool is deferred and loaded on demand via tool_search.
+    /// Built-in tools (read, write, edit, bash, etc.) are always eager;
+    /// only MCP tools (`mcp__*`) are marked deferred when `--tool-search=on`.
+    defer_loading: bool = false,
+    /// An optional hint used by the tool_search ranking (BM25 over name,
+    /// description, parameter names). If empty, the tool name itself is
+    /// used for ranking. Set this on MCP tools discovered from the server
+    /// to improve search relevance.
+    search_hint: []const u8 = "",
     /// Runs the tool. Arguments arrive as a JSON string (authoritative).
     /// `on_update` may be invoked any number of times to stream progress.
     /// Returns a `ToolResult`; throwing is allowed — the loop will catch
@@ -195,6 +204,54 @@ pub const AgentTool = struct {
         cancel: *ai.stream.Cancel,
         on_update: OnUpdate,
     ) anyerror!ToolResult,
+};
+
+// v3.x — Tool search: per-session set of loaded deferred tools.
+// This is a lightweight registry (not a full Channel) that tracks which
+// deferred tools have been activated. It is mutex-guarded for concurrent
+// access from the loop worker thread and any tool_search calls.
+pub const ActiveToolSet = struct {
+    allocator: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+    /// The loaded tool names (owned). Kept in activation order for prompt
+    // cache stability — new tools are appended, never removed.
+    loaded_names: std.ArrayList([]const u8) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) ActiveToolSet {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *ActiveToolSet) void {
+        for (self.loaded_names.items) |name| self.allocator.free(name);
+        self.loaded_names.deinit(self.allocator);
+    }
+
+    /// Returns true if the name was newly added (was not already loaded).
+    pub fn tryAdd(self: *ActiveToolSet, io: std.Io, name: []const u8) !bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        // Check if already present (linear scan is fine; set is small).
+        for (self.loaded_names.items) |existing| {
+            if (std.mem.eql(u8, existing, name)) return false;
+        }
+        const owned = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned);
+        try self.loaded_names.append(self.allocator, owned);
+        return true;
+    }
+
+    pub fn contains(self: *ActiveToolSet, io: std.Io, name: []const u8) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.loaded_names.items) |existing| {
+            if (std.mem.eql(u8, existing, name)) return true;
+        }
+        return false;
+    }
+
+    pub fn loadedNames(self: *ActiveToolSet) []const []const u8 {
+        return self.loaded_names.items;
+    }
 };
 
 pub const AgentEventKind = enum {

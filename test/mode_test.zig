@@ -37,9 +37,187 @@ test "mode print: --provider faux prints response to stdout" {
 
     try testing.expect(result.term == .exited and result.term.exited == 0);
 
-    // The faux provider echoes back the input.
-    try testing.expect(result.stdout.len > 0);
-    try testing.expect(std.mem.indexOf(u8, result.stdout, "hello") != null);
+    // Default text mode retains the exact streamed response and final newline.
+    try testing.expectEqualStrings("you said: hello\n", result.stdout);
+}
+
+fn runPrintWithEnv(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    env: *const std.process.Environ.Map,
+) !std.process.RunResult {
+    return std.process.run(gpa, io, .{
+        .argv = argv,
+        .environ_map = env,
+        .stdout_limit = std.Io.Limit.limited(64 * 1024),
+        .stderr_limit = std.Io.Limit.limited(64 * 1024),
+    });
+}
+
+fn expectJsonField(object: std.json.ObjectMap, key: []const u8) !std.json.Value {
+    return object.get(key) orelse {
+        std.debug.print("missing JSON result field: {s}\n", .{key});
+        return error.TestExpectedEqual;
+    };
+}
+
+test "mode print: JSON result contains all fields and Unicode round-trips" {
+    var threaded = franky.test_helpers.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    const bin = findBin(io) orelse return error.SkipZigTest;
+    const response = "quote: \"\nline two — ✓";
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("FRANKY_FAUX_RESPONSE", response);
+    const result = runPrintWithEnv(gpa, io, &.{
+        bin, "--provider", "faux", "--no-session", "--output-format", "json", "hello",
+    }, &env) catch return error.SkipZigTest;
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try testing.expect(result.term == .exited and result.term.exited == 0);
+    try testing.expectEqual(@as(u8, '\n'), result.stdout[result.stdout.len - 1]);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, result.stdout, "\n"));
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, result.stdout, .{});
+    defer parsed.deinit();
+    const object = parsed.value.object;
+    try testing.expectEqualStrings("result", (try expectJsonField(object, "type")).string);
+    try testing.expectEqualStrings("success", (try expectJsonField(object, "subtype")).string);
+    try testing.expect(!(try expectJsonField(object, "is_error")).bool);
+    try testing.expectEqualStrings(response, (try expectJsonField(object, "result")).string);
+    try testing.expectEqualStrings("", (try expectJsonField(object, "session_id")).string);
+    try testing.expectEqualStrings("faux-1", (try expectJsonField(object, "model")).string);
+    try testing.expectEqual(@as(i64, 1), (try expectJsonField(object, "num_turns")).integer);
+    try testing.expect((try expectJsonField(object, "duration_ms")).integer >= 0);
+    try testing.expect((try expectJsonField(object, "duration_api_ms")).integer >= 0);
+    try testing.expectEqual(@as(f64, 0.0105), (try expectJsonField(object, "total_cost_usd")).float);
+    try testing.expect(!(try expectJsonField(object, "has_unknown_cost")).bool);
+    const usage = (try expectJsonField(object, "usage")).object;
+    try testing.expectEqual(@as(i64, 15), (try expectJsonField(usage, "input_tokens")).integer);
+    try testing.expectEqual(@as(i64, 7), (try expectJsonField(usage, "output_tokens")).integer);
+    try testing.expectEqual(@as(i64, 3), (try expectJsonField(usage, "cache_read_input_tokens")).integer);
+    try testing.expectEqual(@as(i64, 2), (try expectJsonField(usage, "cache_creation_input_tokens")).integer);
+}
+
+test "mode print: JSON result cost equals persisted cost-state" {
+    var threaded = franky.test_helpers.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    const bin = findBin(io) orelse return error.SkipZigTest;
+    const dir_path = try std.fmt.allocPrint(gpa, "/tmp/franky-print-json-{d}", .{franky.ai.stream.nowMillis()});
+    defer gpa.free(dir_path);
+    defer std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    const result = runPrintWithEnv(gpa, io, &.{
+        bin, "--provider", "faux", "--session-dir", dir_path, "--output-format", "json", "hello",
+    }, &env) catch return error.SkipZigTest;
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try testing.expect(result.term == .exited and result.term.exited == 0);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, result.stdout, .{});
+    defer parsed.deinit();
+    const session_id = parsed.value.object.get("session_id").?.string;
+    const transcript_path = try std.fs.path.join(gpa, &.{ dir_path, session_id, "transcript.jsonl" });
+    defer gpa.free(transcript_path);
+    var file = try std.Io.Dir.cwd().openFile(io, transcript_path, .{});
+    defer file.close(io);
+    const bytes = try gpa.alloc(u8, @intCast(try file.length(io)));
+    defer gpa.free(bytes);
+    _ = try file.readPositionalAll(io, bytes, 0);
+    var cost_state: ?std.json.Parsed(std.json.Value) = null;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const record = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+        defer record.deinit();
+        if (record.value.object.get("type")) |kind| {
+            if (kind == .string and std.mem.eql(u8, kind.string, "cost-state")) {
+                cost_state = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+            }
+        }
+    }
+    defer if (cost_state) |*value| value.deinit();
+    try testing.expect(cost_state != null);
+    try testing.expectEqual(
+        parsed.value.object.get("total_cost_usd").?.float,
+        cost_state.?.value.object.get("totalCostUSD").?.float,
+    );
+}
+
+test "mode print: JSON result reports agent errors and max turns" {
+    var threaded = franky.test_helpers.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    const bin = findBin(io) orelse return error.SkipZigTest;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("FRANKY_FAUX_ERROR", "scripted failure");
+    const failed = runPrintWithEnv(gpa, io, &.{
+        bin, "--provider", "faux", "--no-session", "--output-format", "json", "hello",
+    }, &env) catch return error.SkipZigTest;
+    defer gpa.free(failed.stdout);
+    defer gpa.free(failed.stderr);
+    try testing.expect(failed.term == .exited and failed.term.exited == 1);
+    const failure = try std.json.parseFromSlice(std.json.Value, gpa, failed.stdout, .{});
+    defer failure.deinit();
+    try testing.expectEqualStrings("error_during_execution", failure.value.object.get("subtype").?.string);
+    try testing.expect(failure.value.object.get("is_error").?.bool);
+    try testing.expectEqualStrings("", failure.value.object.get("result").?.string);
+    env.deinit();
+    env = std.process.Environ.Map.init(gpa);
+    try env.put("FRANKY_FAUX_TOOL_LOOP", "1");
+    const capped = runPrintWithEnv(gpa, io, &.{
+        bin, "--provider", "faux", "--no-session", "--max-turns", "1", "--output-format", "json", "hello",
+    }, &env) catch return error.SkipZigTest;
+    defer gpa.free(capped.stdout);
+    defer gpa.free(capped.stderr);
+    try testing.expect(capped.term == .exited and capped.term.exited == 1);
+    const maximum = try std.json.parseFromSlice(std.json.Value, gpa, capped.stdout, .{});
+    defer maximum.deinit();
+    try testing.expectEqualStrings("error_max_turns", maximum.value.object.get("subtype").?.string);
+    try testing.expect(maximum.value.object.get("is_error").?.bool);
+    try testing.expectEqual(@as(i64, 1), maximum.value.object.get("num_turns").?.integer);
+}
+
+test "mode print: profile output_format is overridable and unknown CLI values exit 2" {
+    var threaded = franky.test_helpers.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    const bin = findBin(io) orelse return error.SkipZigTest;
+    const dir_path = try std.fmt.allocPrint(gpa, "/tmp/franky-print-profile-{d}", .{franky.ai.stream.nowMillis()});
+    defer gpa.free(dir_path);
+    defer std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    const settings_path = try std.fs.path.join(gpa, &.{ dir_path, "settings.json" });
+    defer gpa.free(settings_path);
+    var file = try std.Io.Dir.cwd().createFile(io, settings_path, .{});
+    var write_buffer: [256]u8 = undefined;
+    var writer = file.writer(io, &write_buffer);
+    try writer.interface.writeAll("{\"profiles\":{\"json-test\":{\"output_format\":\"json\"}}}");
+    try writer.interface.flush();
+    file.close(io);
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("FRANKY_HOME", dir_path);
+    const json_result = runPrintWithEnv(gpa, io, &.{ bin, "--provider", "faux", "--no-session", "--profile", "json-test", "hello" }, &env) catch return error.SkipZigTest;
+    defer gpa.free(json_result.stdout);
+    defer gpa.free(json_result.stderr);
+    try testing.expectEqual(@as(u8, '{'), json_result.stdout[0]);
+    const text_result = runPrintWithEnv(gpa, io, &.{ bin, "--provider", "faux", "--no-session", "--profile", "json-test", "--output-format", "text", "hello" }, &env) catch return error.SkipZigTest;
+    defer gpa.free(text_result.stdout);
+    defer gpa.free(text_result.stderr);
+    try testing.expectEqualStrings("you said: hello\n", text_result.stdout);
+    const invalid = runPrintWithEnv(gpa, io, &.{ bin, "--output-format", "yaml" }, &env) catch return error.SkipZigTest;
+    defer gpa.free(invalid.stdout);
+    defer gpa.free(invalid.stderr);
+    try testing.expect(invalid.term == .exited and invalid.term.exited == 2);
+    try testing.expectEqualStrings("", invalid.stdout);
 }
 
 test "mode rpc: faux provider responds to JSON-RPC prompt request" {

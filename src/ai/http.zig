@@ -1869,10 +1869,17 @@ test "setupClientFromEnv: returns ArenaAllocator that frees Proxy on deinit (no 
             proxy_arena.deinit();
         }
 
-        // Both proxy fields populated.
+        // Both proxy fields populated and their host slices survive
+        // past `createProxyFromEnvVar`'s stack frame (duped into the arena).
         try testing.expect(client.http_proxy != null);
         try testing.expect(client.https_proxy != null);
         try testing.expectEqual(@as(u16, 3128), client.http_proxy.?.port);
+        // Clobber the stack before reading `host.bytes` to catch any
+        // dangling slice pointing into `createProxyFromEnvVar`'s frame.
+        var clobber: [1024]u8 = @splat(0xAA);
+        std.mem.doNotOptimizeAway(&clobber);
+        try testing.expectEqualStrings("proxy.example.com", client.http_proxy.?.host.bytes);
+        try testing.expectEqualStrings("proxy.example.com", client.https_proxy.?.host.bytes);
     }
     // Scope exited cleanly. testing.allocator's leak detector
     // would fire at process exit if any Proxy alloc survived;

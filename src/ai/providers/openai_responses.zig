@@ -511,6 +511,7 @@ test "buildRequestJson: stream=true + instructions + input/message shape" {
     try testing.expect(std.mem.indexOf(u8, body, "\"model\":\"o1\"") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"stream\":true") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"instructions\":\"you are helpful\"") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"parallel_tool_calls\"") == null);
     try testing.expect(std.mem.indexOf(u8, body, "\"type\":\"message\"") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"type\":\"input_text\"") != null);
 }
@@ -565,6 +566,9 @@ test "buildRequestJson: tools serialize without the nested function wrapper" {
     const body = try buildRequestJson(gpa, model, ctx, .{});
     defer gpa.free(body);
 
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
+    defer parsed.deinit();
+    try testing.expect(parsed.value.object.get("parallel_tool_calls") == null);
     try testing.expect(std.mem.indexOf(u8, body, "\"tools\":[{\"type\":\"function\",\"name\":\"get_time\"") != null);
     // No nested function wrapper — the function fields are directly on the tool entry.
     try testing.expect(std.mem.indexOf(u8, body, "\"function\":{") == null);

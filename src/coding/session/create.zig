@@ -203,36 +203,27 @@ pub const SessionState = struct {
     ) !void {
         const parent = self.parent_dir orelse return;
 
-        const title = if (self.transcript.messages.items.len > 0 and
-            self.transcript.messages.items[0].role == .user and
-            self.transcript.messages.items[0].content.len > 0) blk: {
-            const first = self.transcript.messages.items[0].content[0];
-            switch (first) {
-                .text => |t| {
-                    const max_len = 64;
-                    const take = @min(t.text.len, max_len);
-                    break :blk t.text[0..take];
-                },
-                else => break :blk "franky session",
-            }
-        } else "franky session";
-
-        const header = session_mod.SessionHeader{
-            .id = self.session_id,
+        const persist_info: PersistInfo = .{
+            .parent_dir = parent,
+            .session_id = self.session_id,
             .created_at_ms = self.created_at_ms,
-            .updated_at_ms = ai.stream.nowMillis(),
-            .title = title,
-            .provider = info.provider_name,
-            .model = info.model_id,
-            .api = info.api_tag,
+            .provider_name = info.provider_name,
+            .model_id = info.model_id,
+            .api_tag = info.api_tag,
             .thinking_level = cfg.thinking.toString(),
         };
 
-        try session_mod.save(allocator, io, parent, header, &self.transcript, &self.cost_state);
+        try session_mod.save(allocator, io, parent, makeHeader(persist_info, &self.transcript), &self.transcript, &self.cost_state);
+        self.persistBranches(allocator, io);
+    }
 
-        // v1.6.0 — persist the branch tree alongside the header
-        // and transcript.
-        const session_dir = try std.fs.path.join(allocator, &.{ parent, self.session_id });
+    /// Persist the branch tree and active-branch snapshot after saving the transcript.
+    pub fn persistBranches(self: *SessionState, allocator: std.mem.Allocator, io: std.Io) void {
+        const parent = self.parent_dir orelse return;
+        const session_dir = std.fs.path.join(allocator, &.{ parent, self.session_id }) catch |err| {
+            ai.log.log(.warn, "session", "branch_path_failed", "error={s}", .{@errorName(err)});
+            return;
+        };
         defer allocator.free(session_dir);
 
         const entry_maybe = self.tree.branches.getPtr(self.tree.active);
@@ -250,6 +241,51 @@ pub const SessionState = struct {
         };
     }
 };
+
+pub const PersistInfo = struct {
+    parent_dir: ?[]const u8,
+    session_id: []const u8,
+    created_at_ms: i64,
+    provider_name: []const u8,
+    model_id: []const u8,
+    api_tag: []const u8,
+    thinking_level: []const u8,
+    active_branch: []const u8 = "main",
+};
+
+pub fn computeTitle(transcript: *const agent.loop.Transcript) []const u8 {
+    const messages = transcript.messages.items;
+    if (messages.len == 0 or messages[0].role != .user or messages[0].content.len == 0) return "franky session";
+    return switch (messages[0].content[0]) {
+        .text => |t| t.text[0..@min(t.text.len, 64)],
+        else => "franky session",
+    };
+}
+
+fn makeHeader(info: PersistInfo, transcript: *const agent.loop.Transcript) session_mod.SessionHeader {
+    return .{
+        .id = info.session_id,
+        .created_at_ms = info.created_at_ms,
+        .updated_at_ms = ai.stream.nowMillis(),
+        .title = computeTitle(transcript),
+        .provider = info.provider_name,
+        .model = info.model_id,
+        .api = info.api_tag,
+        .thinking_level = info.thinking_level,
+        .active_branch = info.active_branch,
+    };
+}
+
+pub fn persistLive(
+    writer: *session_mod.IncrementalSave,
+    info: PersistInfo,
+    transcript: *const agent.loop.Transcript,
+    cost_state: ?*const ai.types.CostState,
+    reason: session_mod.IncrementalSave.SaveReason,
+) !void {
+    const parent = info.parent_dir orelse return;
+    try writer.save(parent, makeHeader(info, transcript), transcript, cost_state, reason);
+}
 
 // ─── ProviderInfo (provider-lite for persistence headers) ─────────
 

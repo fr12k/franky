@@ -687,6 +687,7 @@ pub const Ctx = struct {
     /// by name. Also used as the fallback tool list when no
     /// preset registry is set (back-compat). Borrowed.
     parent_tools: []const at.AgentTool,
+    mcp_client: ?*const @import("../mcp/client.zig").McpClient = null,
     /// Parent's role. Sub-agents demote only — promotion errors.
     parent_role: role_mod.Role,
     /// Profile name the parent session was started with (the
@@ -1089,11 +1090,14 @@ fn runSubagent(
     // Inject "Current folder: <pwd>" so the sub-agent has an authoritative
     // cwd reference independent of what the parent LLM writes in the prompt.
     const pwd = ctx.environ.getPosix("PWD");
-    const sys_prompt: []const u8 = if (pwd) |p|
+    const local_prompt: []const u8 = if (pwd) |p|
         try std.fmt.allocPrint(allocator, "Current folder: {s}\n\n{s}", .{ p, std.mem.trimEnd(u8, sys_prompt_base, &std.ascii.whitespace) })
     else
         sys_prompt_base;
-    defer if (pwd != null) allocator.free(sys_prompt);
+    defer if (pwd != null) allocator.free(local_prompt);
+    const sys_prompt = if (ctx.mcp_client) |client| if (client.prompt) |section|
+        try std.fmt.allocPrint(allocator, "{s}{s}", .{ local_prompt, section }) else try allocator.dupe(u8, local_prompt) else try allocator.dupe(u8, local_prompt);
+    defer allocator.free(sys_prompt);
 
     // OpenRouter app-attribution for the sub-agent. Computed on the
     // sub-agent's config arena so the header slice + strings outlive the
@@ -1172,32 +1176,11 @@ fn runSubagent(
         null;
     defer if (sub_progress_id) |id| sub_agent.unsubscribe(id);
 
-    // Spawn supervisor — fires sub_agent.cancel on parent cancel
-    // OR timeout. The supervisor exits when `done.flag` is set
-    // by the main thread after `waitForIdle` returns.
-    var supervisor_done = std.atomic.Value(bool).init(false);
-    const supervisor_args = SupervisorArgs{
-        .io = io,
-        .parent_cancel = parent_cancel,
-        .sub_cancel = &sub_agent.cancel,
-        .timeout_ms = parsed.timeout_ms,
-        .start_ms = start_ms,
-        .done = &supervisor_done,
-    };
-    const supervisor = std.Thread.spawn(.{}, supervisorMain, .{supervisor_args}) catch |e| {
-        const msg = std.fmt.allocPrint(allocator, "failed to spawn supervisor thread: {s}", .{@errorName(e)}) catch unreachable;
-        defer allocator.free(msg);
-        return errorResult(allocator, .agent_error, msg, .{ .spawn_id = call_id });
-    };
-
     // v1.31.0 — load `context_file` (if provided) server-side and append
-    // its contents to the prompt before spawning. This is the fix for
-    // the large-diff-to-subagent failure mode: the parent passes a
-    // small instruction + a file path instead of inlining tens of KB
-    // into the JSON `prompt` string (which LLMs emit unreliably —
-    // truncating, dropping, or leaving the placeholder). The loaded
-    // bytes are appended after a separator so the diff-review preset
-    // (which has NO file tools) sees the full content in its prompt.
+    // its contents to the prompt before spawning the supervisor or sub-agent.
+    // Doing this BEFORE spawning the supervisor thread guarantees an early
+    // return on missing/invalid `context_file` (or OOM) never leaves a
+    // supervisor thread running against a destroyed stack frame.
     // Ownership: `effective_prompt_owned` is the joined buffer we hand
     // to `sub_agent.prompt`; null means we borrow `parsed.prompt`
     // directly (no alloc, no free).
@@ -1223,23 +1206,48 @@ fn runSubagent(
         break :blk joined;
     };
 
+    // Spawn supervisor — fires sub_agent.cancel on parent cancel
+    // OR timeout. The supervisor exits when `done.flag` is set
+    // by the main thread. Guarded with `defer` immediately after spawn
+    // so EVERY exit path joins the thread before `supervisor_done` and
+    // `sub_agent.cancel` leave the stack.
+    var supervisor_done = std.atomic.Value(bool).init(false);
+    const supervisor_args = SupervisorArgs{
+        .io = io,
+        .parent_cancel = parent_cancel,
+        .sub_cancel = &sub_agent.cancel,
+        .timeout_ms = parsed.timeout_ms,
+        .start_ms = start_ms,
+        .done = &supervisor_done,
+    };
+    const supervisor = std.Thread.spawn(.{}, supervisorMain, .{supervisor_args}) catch |e| {
+        const msg = std.fmt.allocPrint(allocator, "failed to spawn supervisor thread: {s}", .{@errorName(e)}) catch unreachable;
+        defer allocator.free(msg);
+        return errorResult(allocator, .agent_error, msg, .{ .spawn_id = call_id });
+    };
+    var supervisor_joined = false;
+    defer if (!supervisor_joined) {
+        supervisor_done.store(true, .release);
+        supervisor.join();
+    };
+
     // Run the sub-agent. Buffered: we wait until idle and read
     // the final assistant text from its transcript.
     ai.log.log(.info, "subagent", "spawn", "preset={s} profile={s} call_id={s} model={s} role={s} timeout_ms={d} max_turns={d}", .{
         preset.name, effective_profile, call_id, provider_info.model_id, sub_role.toString(), parsed.timeout_ms, parsed.max_turns,
     });
     sub_agent.prompt(effective_prompt) catch |e| {
-        supervisor_done.store(true, .release);
-        supervisor.join();
         const msg = std.fmt.allocPrint(allocator, "agent.prompt failed: {s}", .{@errorName(e)}) catch unreachable;
         defer allocator.free(msg);
         return errorResult(allocator, .agent_error, msg, .{ .spawn_id = call_id });
     };
     sub_agent.waitForIdle();
 
-    // Stop the supervisor.
+    // Stop the supervisor before inspecting `sub_agent.cancel` so it
+    // can't race with the timeout/abort outcome check below.
     supervisor_done.store(true, .release);
     supervisor.join();
+    supervisor_joined = true;
 
     const elapsed_ms: i64 = ai.stream.nowMillis() - start_ms;
 
@@ -2450,4 +2458,80 @@ test "executeUnconfigured returns config_error" {
     defer r.deinit(gpa);
     try testing.expect(r.is_error);
     try testing.expectEqualStrings("config_error", r.tool_code.?);
+}
+
+test "runSubagent: missing context_file returns invalid_args without leaking supervisor thread" {
+    // Regression test: previously `runSubagent` spawned the supervisor thread
+    // (which borrows `&supervisor_done` and `&sub_agent.cancel` on the stack)
+    // BEFORE calling `loadContextFile`. A missing `context_file` returned early
+    // without joining the supervisor; when the calling worker thread exited and
+    // unmapped its stack, the orphaned supervisor woke up ~1s later and hit
+    // SIGSEGV on `args.done.load(.acquire)`.
+    const gpa = testing.allocator;
+    var threaded = @import("../../test_helpers.zig").threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var presets = PresetRegistry.init(gpa);
+    defer presets.deinit();
+    try presets.register(.{
+        .name = "test-review",
+        .description = "test preset",
+        .default_profile = "",
+        .default_role = .read,
+        .default_system_prompt = "sys",
+        .build_tools = buildDiffReviewTools,
+    });
+
+    var env_map = std.process.Environ.Map.init(gpa);
+    defer env_map.deinit();
+    try env_map.put("FRANKY_PROVIDER", "faux");
+    try env_map.put("FRANKY_MODEL", "faux-1");
+
+    var reg = ai.registry.Registry.init(gpa);
+    defer reg.deinit();
+
+    var ws: workspace_mod.Workspace = .{ .root = "/tmp" };
+
+    const ctx: Ctx = .{
+        .registry = &reg,
+        .environ = .empty,
+        .environ_map = &env_map,
+        .parent_tools = &.{},
+        .parent_role = .read,
+        .presets = &presets,
+        .parameters_json_owned = "",
+        .permission_store = null,
+        .parent_session_dir = null,
+        .workspace = &ws,
+    };
+
+    const Worker = struct {
+        ctx: *const Ctx,
+        io: std.Io,
+        ok: bool = false,
+        fn run(self: *@This()) void {
+            var cancel = ai.stream.Cancel{};
+            var r = runSubagent(
+                gpa,
+                self.io,
+                "call-missing-cf",
+                "{\"preset\":\"test-review\",\"prompt\":\"review\",\"context_file\":\"nonexistent_regression_file_12345.patch\"}",
+                &cancel,
+                self.ctx,
+            ) catch return;
+            defer r.deinit(gpa);
+            self.ok = r.is_error and r.tool_code != null and std.mem.eql(u8, r.tool_code.?, "invalid_args");
+        }
+    };
+
+    // Execute `runSubagent` on a short-lived worker thread so its stack is
+    // unmapped as soon as `runSubagent` returns, then wait >1s (past
+    // `supervisorMain`'s sleep interval). An unjoined supervisor thread
+    // would SIGSEGV here when waking up to read `&supervisor_done`.
+    var w: Worker = .{ .ctx = &ctx, .io = io };
+    const t = try std.Thread.spawn(.{}, Worker.run, .{&w});
+    t.join();
+    try testing.expect(w.ok);
+    io.sleep(.fromMilliseconds(1100), .awake) catch {};
 }
