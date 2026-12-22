@@ -7,9 +7,9 @@
 //!                   block) and `Grant` (the on-disk cache record).
 //!   2. Discovery  — RFC 9728 protected-resource metadata + RFC 8414
 //!                   authorization-server metadata.
-//!   3. Flow       — PKCE authorization-code flow with a loopback
-//!                   redirect receiver and RFC 7591 dynamic client
-//!                   registration.
+//!   3. Flow       — PKCE authorization-code flow with a loopback or
+//!                   external redirect receiver and RFC 7591 dynamic
+//!                   client registration.
 //!   4. Token cache — `$FRANKY_MCP_TOKEN_DIR/<server>.json` (or the
 //!                   `$FRANKY_HOME`/`$HOME` fallbacks), written 0600
 //!                   with tempfile+fsync+rename, merge-on-save so a
@@ -21,9 +21,11 @@
 //!     authorization URL is surfaced (it carries the PKCE *challenge*
 //!     and `state`, neither of which is a credential).
 //!   - Cache files are written 0600.
-//!   - A configured redirect URL must be http on a loopback host.
-//!   - `state` is validated with a constant-time compare; PKCE S256
-//!     is mandatory.
+//!   - The loopback receiver requires configured redirect URLs to be
+//!     http on a loopback host. External receivers enforce their own
+//!     redirect policy and validate callback state.
+//!   - Loopback `state` is validated with a constant-time compare;
+//!     PKCE S256 is mandatory.
 //!   - The OS browser opener receives the URL as a single argv
 //!     element, no shell, http(s) only.
 
@@ -47,8 +49,9 @@ pub const OAuthConfig = struct {
     /// URL of a client-id metadata document (MCP draft extension);
     /// when set it acts as the client id itself.
     client_id_metadata_document: ?[]const u8 = null,
-    /// Configured redirect URL. Must be http on loopback; null →
-    /// bind an ephemeral `http://127.0.0.1:<port>/callback`.
+    /// Configured redirect URL. For loopback it must be http on
+    /// loopback; null binds an ephemeral 127.0.0.1 callback. External
+    /// receivers interpret and validate this value themselves.
     redirect_url: ?[]const u8 = null,
     /// Scope narrowing; empty = server default.
     scopes: []const []const u8 = &.{},
@@ -132,6 +135,31 @@ pub const AuthorizeOutcome = struct {
     authorization_url: ?[]const u8 = null,
 };
 
+/// An externally hosted callback broker. It must route each callback to
+/// the matching attempt, validate the state supplied to `begin` (using a
+/// constant-time comparison), reject missing codes and OAuth errors, and
+/// enforce its own redirect URI and timeout policies. Codes are credentials
+/// and must not be logged or exposed to unrelated callers.
+///
+/// `redirect_uri` receives the server name and configured redirect (which
+/// may be null); its result must remain valid for the authorization flow,
+/// normally by allocating with the supplied allocator. `begin` registers the
+/// state before the authorization URL is published; it must copy any input
+/// it needs beyond the call. A failed `begin` must clean up its own partial
+/// registration. After a successful `begin`, `end` is called exactly once,
+/// on success or error, before `authorize` returns. `await_callback` waits
+/// at most the supplied timeout and returns the validated authorization code
+/// allocated with the supplied allocator (or otherwise valid for the flow).
+/// The broker and userdata must remain valid for the entire `authorize` call;
+/// concurrent attempts must be isolated by the broker.
+pub const ExternalCallback = struct {
+    userdata: ?*anyopaque,
+    redirect_uri: *const fn (?*anyopaque, std.mem.Allocator, []const u8, ?[]const u8) anyerror![]const u8,
+    begin: *const fn (?*anyopaque, []const u8, []const u8, u32) anyerror!void,
+    await_callback: *const fn (?*anyopaque, std.mem.Allocator, std.Io, u32) anyerror![]const u8,
+    end: *const fn (?*anyopaque) void,
+};
+
 pub const AuthorizeOptions = struct {
     /// true in the interactive TUI (enables the OS browser opener);
     /// false in print/rpc/proxy contexts.
@@ -148,6 +176,8 @@ pub const AuthorizeOptions = struct {
         timeout_seconds: u32,
     ) void = null,
     userdata: ?*anyopaque = null,
+    /// Null retains the standalone loopback listener behavior.
+    callback: ?ExternalCallback = null,
 };
 
 // ─── Token cache ────────────────────────────────────────────────
@@ -351,22 +381,32 @@ pub fn discover(
 
     // RFC 9728: protected-resource metadata → authorization_servers[].
     var issuer: ?[]const u8 = null;
-    const prm_url = try std.fmt.allocPrint(arena, "{s}/.well-known/oauth-protected-resource", .{origin});
-    if (fetchJson(arena, io, .GET, prm_url, null, environ_map)) |res| {
-        if (res.status >= 200 and res.status < 300) {
-            if (parseJsonBody(ProtectedResourceMetadata, arena, res.body)) |prm| {
-                if (prm.authorization_servers.len > 0) issuer = prm.authorization_servers[0];
-            } else |_| {}
-        }
-    } else |_| {}
+    const suffix = server_url[origin.len..];
+    const resource_path = suffix[0 .. std.mem.indexOfAny(u8, suffix, "?#") orelse suffix.len];
+    for ([_][]const u8{ resource_path, "" }, 0..) |path, i| {
+        if (i == 1 and resource_path.len == 0) break;
+        const prm_url = try metadataUrl(arena, origin, "oauth-protected-resource", path);
+        const res = fetchJson(arena, io, .GET, prm_url, null, environ_map) catch continue;
+        log.log(.debug, "mcp-oauth", "discover", "protected-resource metadata: HTTP {d}", .{res.status});
+        if (res.status < 200 or res.status >= 300) continue;
+        const prm = parseJsonBody(ProtectedResourceMetadata, arena, res.body) catch |err| {
+            log.log(.debug, "mcp-oauth", "discover", "invalid protected-resource metadata: {s}", .{@errorName(err)});
+            continue;
+        };
+        if (prm.authorization_servers.len == 0) continue;
+        issuer = prm.authorization_servers[0];
+        break;
+    }
 
-    // RFC 8414: authorization-server metadata.
+    // RFC 8414 inserts the well-known segment before the issuer path.
     const as_base = issuer orelse origin;
     const as_origin = try originOf(arena, as_base);
-    const asm_url = try std.fmt.allocPrint(arena, "{s}/.well-known/oauth-authorization-server", .{as_origin});
+    const asm_url = try metadataUrl(arena, as_origin, "oauth-authorization-server", std.mem.trimEnd(u8, as_base[as_origin.len..], "/"));
     if (fetchJson(arena, io, .GET, asm_url, null, environ_map)) |res| {
+        log.log(.debug, "mcp-oauth", "discover", "authorization-server metadata: HTTP {d}", .{res.status});
         if (res.status >= 200 and res.status < 300) {
             if (parseJsonBody(AsMetadata, arena, res.body)) |meta| {
+                try validateMetadataIssuer(as_base, meta.issuer);
                 if (meta.authorization_endpoint != null and meta.token_endpoint != null) {
                     // S256 must be advertised when the server lists
                     // methods; servers that omit the field are assumed
@@ -380,11 +420,13 @@ pub fn discover(
                         .authorization_endpoint = meta.authorization_endpoint.?,
                         .token_endpoint = meta.token_endpoint.?,
                         .registration_endpoint = meta.registration_endpoint,
-                        .issuer = if (meta.issuer) |i| i else as_base,
+                        .issuer = as_base,
                         .scopes_supported = meta.scopes_supported,
                     };
                 }
-            } else |_| {}
+            } else |err| {
+                log.log(.debug, "mcp-oauth", "discover", "invalid authorization-server metadata: {s}", .{@errorName(err)});
+            }
         }
     } else |_| {}
 
@@ -397,12 +439,30 @@ pub fn discover(
     };
 }
 
+// RFC 8414 requires an exact issuer match before using any metadata.
+fn validateMetadataIssuer(expected: []const u8, actual: ?[]const u8) !void {
+    const issuer = actual orelse return error.OAuthIssuerMissing;
+    if (!std.mem.eql(u8, expected, issuer)) return error.OAuthIssuerMismatch;
+}
+
+test "authorization server metadata requires an exact issuer match" {
+    const expected = "https://auth.example.com/tenant";
+    try validateMetadataIssuer(expected, expected);
+    try std.testing.expectError(error.OAuthIssuerMissing, validateMetadataIssuer(expected, null));
+    try std.testing.expectError(error.OAuthIssuerMismatch, validateMetadataIssuer(expected, "https://auth.example.com"));
+    try std.testing.expectError(error.OAuthIssuerMismatch, validateMetadataIssuer(expected, "https://auth.example.com/tenant/"));
+}
+
+fn metadataUrl(arena: std.mem.Allocator, origin: []const u8, name: []const u8, path: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}/.well-known/{s}{s}", .{ origin, name, path });
+}
+
 /// Extract scheme://authority from a URL (no trailing path).
 fn originOf(arena: std.mem.Allocator, url: []const u8) ![]const u8 {
     const scheme_end = std.mem.indexOf(u8, url, "://") orelse return error.MalformedUrl;
     const after = scheme_end + 3;
     const rest = url[after..];
-    const path_start = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    const path_start = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
     return try std.fmt.allocPrint(arena, "{s}://{s}", .{ url[0..scheme_end], rest[0..path_start] });
 }
 
@@ -412,6 +472,29 @@ fn originOf(arena: std.mem.Allocator, url: []const u8) ![]const u8 {
 /// (allocated on `arena`) and the status code; callers apply their
 /// own status policy and typed JSON parsing.
 const HttpJsonResult = struct { status: u16, body: []const u8 };
+const oauth_http_timeout_ms = 30_000;
+
+/// Bound the entire request, including response body reads. Cancellation is
+/// cooperative through std.Io; wait for the request task to finish before
+/// releasing its client, writer, or allocator.
+fn fetchWithTimeout(client: *http_mod.Client, options: http_mod.Client.FetchOptions, timeout_ms: u64) !http_mod.Client.FetchResult {
+    const Result = union(enum) {
+        response: http_mod.Client.FetchError!http_mod.Client.FetchResult,
+        timeout: std.Io.Cancelable!void,
+    };
+    var buffer: [2]Result = undefined;
+    var select = std.Io.Select(Result).init(client.io, &buffer);
+    defer select.cancelDiscard();
+    try select.concurrent(.response, http_mod.Client.fetch, .{ client, options });
+    try select.concurrent(.timeout, std.Io.sleep, .{ client.io, std.Io.Duration.fromMilliseconds(@intCast(timeout_ms)), .awake });
+    return switch (try select.await()) {
+        .response => |result| try result,
+        .timeout => |result| blk: {
+            try result;
+            break :blk error.Timeout;
+        },
+    };
+}
 
 fn fetchJson(
     arena: std.mem.Allocator,
@@ -444,26 +527,25 @@ fn fetchJson(
         .{ .name = "content-type", .value = content_type },
         .{ .name = "accept", .value = "application/json" },
     };
-    const result = client.fetch(.{
+    const result = fetchWithTimeout(&client, .{
         .location = .{ .url = url },
         .method = method,
         .payload = payload,
         .extra_headers = &headers,
         .response_writer = &bw.writer,
-    }) catch |err| {
+    }, oauth_http_timeout_ms) catch |err| {
         log.log(.debug, "mcp-oauth", "http", "{s} {s} failed: {s}", .{ @tagName(method), url, @errorName(err) });
         return err;
     };
     // Dupe before `bw.deinit()` — `written()` aliases the writer's
     // internal buffer, which deinit frees.
-    return .{ .status = @intFromEnum(result.status), .body = try arena.dupe(u8, bw.written()) };
+    return .{ .status = @backingInt(result.status), .body = try arena.dupe(u8, bw.written()) };
 }
 
-/// Parse `body` as a JSON object into `T` via its
-/// `jsonParseFromValue` hook (json_meta-backed). Shape errors map to
-/// `error.MalformedJson`.
+/// Parse an OAuth response, tolerating fields this client does not use.
+/// Shape errors map to `error.MalformedJson`.
 fn parseJsonBody(comptime T: type, arena: std.mem.Allocator, body: []const u8) !T {
-    return std.json.parseFromSliceLeaky(T, arena, body, .{}) catch |err| switch (err) {
+    return std.json.parseFromSliceLeaky(T, arena, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedJson,
     };
@@ -499,14 +581,18 @@ fn postForm(
     url: []const u8,
     environ_map: ?*const std.process.Environ.Map,
     body: []const u8,
+    phase: []const u8,
 ) FormPostError!TokenResponse {
-    const res = fetchJson(arena, io, .POST, url, body, environ_map) catch
+    const res = fetchJson(arena, io, .POST, url, body, environ_map) catch |err| {
+        log.log(.warn, "mcp-oauth", phase, "request failed: {s}", .{@errorName(err)});
         return error.HttpError;
+    };
     if (res.status >= 400) {
         // RFC 6749 §5.2 — detect invalid_grant so the caller can
         // drop the cache and fall through to consent.
         if (std.mem.indexOf(u8, res.body, "invalid_grant") != null)
             return error.InvalidGrant;
+        log.log(.warn, "mcp-oauth", phase, "request rejected: HTTP {d}", .{res.status});
         return error.HttpError;
     }
     return parseJsonBody(TokenResponse, arena, res.body) catch |err| switch (err) {
@@ -608,24 +694,30 @@ pub fn authorize(
         client_secret = grant.client_secret;
     }
 
-    // 4. Loopback receiver — bind before registration so the
-    // redirect_uri is known. When a client id was supplied without a
-    // redirect override, we still bind: pre-registered clients must
-    // accept the loopback redirect (MCP convention).
-    var receiver = try LoopbackReceiver.bind(arena, io, oauth.redirect_url);
-    defer receiver.deinit(io);
+    // 4. Select the redirect before registration. Without an external
+    // broker, bind even for pre-registered clients (MCP convention).
+    var receiver: ?LoopbackReceiver = null;
+    defer if (receiver) |*r| r.deinit(io);
+    const redirect_uri = if (opts.callback) |external|
+        try external.redirect_uri(external.userdata, arena, server.name, oauth.redirect_url)
+    else blk: {
+        receiver = try LoopbackReceiver.bind(arena, io, oauth.redirect_url);
+        break :blk receiver.?.redirect_uri;
+    };
 
     if (client_id == null) {
         const reg_endpoint = disco.registration_endpoint orelse
             return error.OAuthNoRegistrationEndpoint;
-        const reg = try registerClient(arena, io, reg_endpoint, receiver.redirect_uri, environ_map);
+        log.log(.debug, "mcp-oauth", "register", "endpoint={s}", .{reg_endpoint});
+        const reg = try registerClient(arena, io, reg_endpoint, redirect_uri, environ_map);
         client_id = reg.client_id;
         client_secret = reg.client_secret;
     }
 
     // 5. PKCE.
-    try io.randomSecure(&receiver.pkce_random);
-    const verifier = try base64UrlNoPad(arena, &receiver.pkce_random);
+    var pkce_random: [32]u8 = undefined;
+    try io.randomSecure(&pkce_random);
+    const verifier = try base64UrlNoPad(arena, &pkce_random);
     var challenge_hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(verifier, &challenge_hash, .{});
     const challenge = try base64UrlNoPad(arena, &challenge_hash);
@@ -647,14 +739,21 @@ pub fn authorize(
     const auth_url = try buildAuthorizationUrl(arena, .{
         .endpoint = disco.authorization_endpoint,
         .client_id = client_id.?,
-        .redirect_uri = receiver.redirect_uri,
+        .redirect_uri = redirect_uri,
         .state = state,
         .code_challenge = challenge,
         .scope = scope_buf.items,
         .resource = server.url,
     });
 
-    // 6. Consent.
+    // 6. Consent. Keep cleanup in function scope, including on exchange
+    // failure; do not publish the URL until the broker has registered state.
+    var external_begun = false;
+    defer if (external_begun) opts.callback.?.end(opts.callback.?.userdata);
+    if (opts.callback) |external| {
+        try external.begin(external.userdata, server.name, state, oauth.callback_timeout_seconds);
+        external_begun = true;
+    }
     if (opts.on_authorization_url) |sink| {
         sink(opts.userdata, server.name, auth_url, oauth.callback_timeout_seconds);
     } else {
@@ -664,19 +763,22 @@ pub fn authorize(
         openBrowser(arena, io, auth_url);
     }
 
-    const callback = try receiver.awaitCallback(io, state, oauth.callback_timeout_seconds);
+    const code = if (opts.callback) |external|
+        try external.await_callback(external.userdata, arena, io, oauth.callback_timeout_seconds)
+    else
+        (try receiver.?.awaitCallback(io, state, oauth.callback_timeout_seconds)).code;
 
     // 7. Exchange.
     var form: std.ArrayList(u8) = .empty;
     defer form.deinit(arena);
     try appendFormField(&form, arena, "grant_type", "authorization_code");
-    try appendFormField(&form, arena, "code", callback.code);
-    try appendFormField(&form, arena, "redirect_uri", receiver.redirect_uri);
+    try appendFormField(&form, arena, "code", code);
+    try appendFormField(&form, arena, "redirect_uri", redirect_uri);
     try appendFormField(&form, arena, "code_verifier", verifier);
     try appendFormField(&form, arena, "client_id", client_id.?);
     if (client_secret) |cs| try appendFormField(&form, arena, "client_secret", cs);
 
-    const tok = try postForm(arena, io, disco.token_endpoint, environ_map, form.items);
+    const tok = try postForm(arena, io, disco.token_endpoint, environ_map, form.items, "token-exchange");
     const grant: Grant = .{
         .access_token = tok.access_token,
         .refresh_token = tok.refresh_token,
@@ -728,7 +830,7 @@ pub fn tryRefresh(
     try appendFormField(&form, arena, "client_id", grant.client_id);
     if (grant.client_secret) |cs| try appendFormField(&form, arena, "client_secret", cs);
 
-    const tok = try postForm(arena, io, grant.token_url, environ_map, form.items);
+    const tok = try postForm(arena, io, grant.token_url, environ_map, form.items, "refresh");
 
     var out = try grant.dupe(arena);
     out.access_token = tok.access_token;
@@ -769,9 +871,14 @@ fn registerClient(
         .token_endpoint_auth_method = "none",
     }, .{});
 
-    const res = fetchJson(arena, io, .POST, registration_endpoint, body, environ_map) catch
+    const res = fetchJson(arena, io, .POST, registration_endpoint, body, environ_map) catch |err| {
+        log.log(.warn, "mcp-oauth", "register", "request failed: {s}", .{@errorName(err)});
         return error.HttpError;
-    if (res.status < 200 or res.status >= 300) return error.HttpError;
+    };
+    if (res.status < 200 or res.status >= 300) {
+        log.log(.warn, "mcp-oauth", "register", "request rejected: HTTP {d}", .{res.status});
+        return error.HttpError;
+    }
     return parseJsonBody(Registration, arena, res.body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedResponse,
@@ -848,11 +955,6 @@ const LoopbackReceiver = struct {
     server: std.Io.net.Server,
     redirect_uri: []const u8,
     arena: std.mem.Allocator,
-    /// Random bytes reserved for the PKCE verifier (filled by the
-    /// caller after bind so the struct stays the single owner of the
-    /// listener's lifetime).
-    pkce_random: [32]u8 = undefined,
-
     fn bind(arena: std.mem.Allocator, io: std.Io, configured_redirect: ?[]const u8) !LoopbackReceiver {
         if (configured_redirect) |r| {
             // Enforce loopback + http on a configured redirect URL —
@@ -1221,6 +1323,31 @@ test "Grant.isExpired: skew" {
     try testing.expect(!no_exp.isExpired(1 << 60));
 }
 
+test "OAuth well-known URLs preserve resource and issuer paths" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    try std.testing.expectEqualStrings("https://mcp.example.com/.well-known/oauth-protected-resource/v2/mcp", try metadataUrl(arena, "https://mcp.example.com", "oauth-protected-resource", "/v2/mcp"));
+    try std.testing.expectEqualStrings("https://auth.example.com/.well-known/oauth-authorization-server/tenant", try metadataUrl(arena, "https://auth.example.com", "oauth-authorization-server", "/tenant"));
+}
+
+test "OAuth discovery metadata accepts extension fields" {
+    var storage = std.heap.ArenaAllocator.init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const resource = try parseJsonBody(ProtectedResourceMetadata, arena,
+        \\{"resource":"https://mcp.example.com/v2/mcp","authorization_servers":["https://auth.example.com/tenant"]}
+    );
+    try testing.expectEqualStrings("https://auth.example.com/tenant", resource.authorization_servers[0]);
+    const server = try parseJsonBody(AsMetadata, arena,
+        \\{"authorization_endpoint":"https://auth.example.com/authorize","token_endpoint":"https://auth.example.com/token","registration_endpoint":"https://auth.example.com/register","response_types_supported":["code"]}
+    );
+    try testing.expectEqualStrings("https://auth.example.com/register", server.registration_endpoint.?);
+    try testing.expectError(error.MalformedJson, parseJsonBody(ProtectedResourceMetadata, arena,
+        \\{"authorization_servers":42}
+    ));
+}
+
 test "originOf" {
     var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_inst.deinit();
@@ -1530,6 +1657,34 @@ pub fn stubServeOneForProbe(io: std.Io, stream: *std.Io.net.Stream, status: u16,
     writer.interface.flush() catch return;
 }
 
+test "OAuth HTTP timeout cancels a stalled registration response" {
+    var threaded = @import("../../test_helpers.zig").threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .kernel_backlog = 4, .reuse_address = true });
+    defer server.deinit(io);
+    const Stub = struct {
+        fn run(srv: *std.Io.net.Server, worker_io: std.Io) void {
+            var stream = srv.accept(worker_io) catch return;
+            defer stream.close(worker_io);
+            drainRequest(worker_io, &stream);
+            worker_io.sleep(.fromMilliseconds(500), .awake) catch {};
+        }
+    };
+    const worker = try std.Thread.spawn(.{}, Stub.run, .{ &server, io });
+    defer worker.join();
+    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/register", .{server.socket.address.getPort()});
+    defer testing.allocator.free(url);
+    var client = http_mod.Client{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+    try testing.expectError(error.Timeout, fetchWithTimeout(&client, .{
+        .location = .{ .url = url },
+        .method = .POST,
+        .payload = "{}",
+    }, 100));
+}
+
 test "authorize: full consent round-trip against stub AS" {
     var threaded = @import("../../test_helpers.zig").threadedIo();
     defer threaded.deinit();
@@ -1541,7 +1696,7 @@ test "authorize: full consent round-trip against stub AS" {
     const arena = arena_inst.allocator();
 
     // ── Stub AS: discovery metadata → dynamic registration → token
-    // exchange. Three sequential requests. ─────────────────────────
+    // exchange. Four sequential requests. ──────────────────────────
     const loopback = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
     var as_addr = loopback;
     var as_srv = try std.Io.net.IpAddress.listen(&as_addr, io, .{
@@ -1557,11 +1712,14 @@ test "authorize: full consent round-trip against stub AS" {
         port: u16,
 
         fn run(self: *@This()) void {
-            // 1. RFC 9728 protected-resource metadata — the stub
-            //    does not serve it (404), discovery falls back to the
-            //    resource origin as issuer.
+            // 1. RFC 9728 protected-resource metadata at the MCP path.
+            // Include a field the client doesn't use, as real servers do.
+            const resource = std.fmt.allocPrint(testing.allocator,
+                \\{{"resource":"http://127.0.0.1:{d}/mcp","authorization_servers":["http://127.0.0.1:{d}"]}}
+            , .{ self.port, self.port }) catch return;
+            defer testing.allocator.free(resource);
             var s0 = self.srv.accept(self.io) catch return;
-            stubServeOneForProbe(self.io, &s0, 404, "{}");
+            stubServeOne(self.io, &s0, resource);
 
             // 2. RFC 8414 authorization-server metadata.
             var s1 = self.srv.accept(self.io) catch return;
@@ -1713,6 +1871,222 @@ test "authorize: full consent round-trip against stub AS" {
     const again = try authorize(arena, io, &server, null, cache_dir, .{});
     try testing.expectEqual(CacheAction.reused, again.cache_action);
     try testing.expectEqualStrings("stub-access-token", again.grant.access_token);
+}
+
+test "authorize: external callback broker integrates with stub AS" {
+    var threaded = @import("../../test_helpers.zig").threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    const redirect = "https://proxy.example/oauth/callback?tenant=a%20b";
+    const configured = "https://configured.example/callback";
+    const timeout: u32 = 17;
+
+    const Broker = struct {
+        stage: enum { initial, selected, begun, published, awaited, ended } = .initial,
+        state: [64]u8 = undefined,
+        state_len: usize = 0,
+        url: []const u8 = "",
+        fail_begin: bool = false,
+        fail_await: bool = false,
+        expect_configured: bool = true,
+        valid: bool = true,
+
+        fn select(userdata: ?*anyopaque, alloc: std.mem.Allocator, name: []const u8, configured_uri: ?[]const u8) ![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            self.valid = self.valid and self.stage == .initial and std.mem.eql(u8, name, "external-mcp") and
+                (if (self.expect_configured)
+                    configured_uri != null and std.mem.eql(u8, configured_uri.?, configured)
+                else
+                    configured_uri == null);
+            self.stage = .selected;
+            return alloc.dupe(u8, redirect);
+        }
+        fn begin(userdata: ?*anyopaque, name: []const u8, state: []const u8, seconds: u32) !void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            self.valid = self.valid and self.stage == .selected and std.mem.eql(u8, name, "external-mcp") and
+                state.len == 32 and seconds == timeout;
+            if (state.len > self.state.len) return error.TestInvalidStateLength;
+            @memcpy(self.state[0..state.len], state);
+            self.state_len = state.len;
+            if (self.fail_begin) return error.BrokerBeginFailed;
+            self.stage = .begun;
+        }
+        fn sink(userdata: ?*anyopaque, name: []const u8, url: []const u8, seconds: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            self.valid = self.valid and self.stage == .begun and std.mem.eql(u8, name, "external-mcp") and seconds == timeout;
+            self.url = url;
+            self.stage = .published;
+        }
+        fn awaitCallback(userdata: ?*anyopaque, alloc: std.mem.Allocator, _: std.Io, seconds: u32) ![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            self.valid = self.valid and self.stage == .published and seconds == timeout;
+            self.stage = .awaited;
+            if (self.fail_await) return error.OAuthConsentTimeout;
+            return alloc.dupe(u8, "external-code");
+        }
+        fn end(userdata: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            self.valid = self.valid and self.stage == .awaited;
+            self.stage = .ended;
+        }
+        fn callback(self: *@This()) ExternalCallback {
+            return .{ .userdata = self, .redirect_uri = select, .begin = begin, .await_callback = awaitCallback, .end = end };
+        }
+    };
+    const Stub = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        port: u16,
+        requests: usize,
+        fail_exchange: bool,
+        registration: [4096]u8 = undefined,
+        registration_len: usize = 0,
+        token: [4096]u8 = undefined,
+        token_len: usize = 0,
+        ok: bool = true,
+
+        fn serve(self: *@This(), response: []const u8, status: u16, capture: ?[]u8) !usize {
+            const stream = try self.srv.accept(self.io);
+            defer stream.close(self.io);
+            var rbuf: [4096]u8 = undefined;
+            var reader = stream.reader(self.io, &rbuf);
+            var line_buf: [2048]u8 = undefined;
+            var line_len: usize = 0;
+            var content_len: usize = 0;
+            while (true) {
+                var b: [1]u8 = undefined;
+                try reader.interface.readSliceAll(&b);
+                if (b[0] == '\n') {
+                    const line = std.mem.trimEnd(u8, line_buf[0..line_len], "\r");
+                    if (line.len == 0) break;
+                    if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                        content_len = try std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " \t"), 10);
+                    }
+                    line_len = 0;
+                } else {
+                    if (line_len == line_buf.len) return error.TestRequestTooLarge;
+                    line_buf[line_len] = b[0];
+                    line_len += 1;
+                }
+            }
+            var discard: [4096]u8 = undefined;
+            const body = capture orelse &discard;
+            if (content_len > body.len) return error.TestRequestTooLarge;
+            try reader.interface.readSliceAll(body[0..content_len]);
+            var wbuf: [2048]u8 = undefined;
+            var writer = stream.writer(self.io, &wbuf);
+            try writer.interface.print("HTTP/1.1 {d} \r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, response.len, response });
+            try writer.interface.flush();
+            return content_len;
+        }
+        fn run(self: *@This()) void {
+            self.runFallible() catch {
+                self.ok = false;
+            };
+        }
+        fn runFallible(self: *@This()) !void {
+            var resource_buf: [512]u8 = undefined;
+            const resource = try std.fmt.bufPrint(&resource_buf, "{{\"authorization_servers\":[\"http://127.0.0.1:{d}\"]}}", .{self.port});
+            _ = try self.serve(resource, 200, null);
+            var meta_buf: [1024]u8 = undefined;
+            const meta = try std.fmt.bufPrint(&meta_buf, "{{\"issuer\":\"http://127.0.0.1:{d}\",\"authorization_endpoint\":\"http://127.0.0.1:{d}/authorize\",\"token_endpoint\":\"http://127.0.0.1:{d}/token\",\"registration_endpoint\":\"http://127.0.0.1:{d}/register\",\"code_challenge_methods_supported\":[\"S256\"]}}", .{ self.port, self.port, self.port, self.port });
+            _ = try self.serve(meta, 200, null);
+            self.registration_len = try self.serve("{\"client_id\":\"external-client\"}", 200, &self.registration);
+            if (self.requests == 4) {
+                self.token_len = try self.serve(if (self.fail_exchange) "{\"error\":\"invalid_grant\"}" else "{\"access_token\":\"external-token\",\"refresh_token\":\"external-refresh\"}", if (self.fail_exchange) 400 else 200, &self.token);
+            }
+        }
+    };
+    const Fields = struct {
+        fn get(alloc: std.mem.Allocator, encoded: []const u8, key: []const u8) ![]const u8 {
+            var it = std.mem.splitScalar(u8, encoded, '&');
+            while (it.next()) |pair| {
+                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+                if (std.mem.eql(u8, pair[0..eq], key)) return percentDecode(alloc, pair[eq + 1 ..]);
+            }
+            return error.TestMissingField;
+        }
+    };
+
+    // Exercise success, begin failure, timeout, and exchange failure. The
+    // broker must be ended once after successful begin, even on later errors.
+    for (0..4) |scenario| {
+        const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        var listen_addr = addr;
+        var srv = try listen_addr.listen(io, .{ .kernel_backlog = 8, .reuse_address = true });
+        defer srv.deinit(io);
+        const port = srv.socket.address.getPort();
+        var stub = Stub{ .srv = &srv, .io = io, .port = port, .requests = if (scenario == 0 or scenario == 3) 4 else 3, .fail_exchange = scenario == 3 };
+        const worker = try std.Thread.spawn(.{}, Stub.run, .{&stub});
+        var joined = false;
+        defer if (!joined) {
+            var wake = addr;
+            wake.setPort(port);
+            if (wake.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
+            worker.join();
+        };
+        var broker = Broker{ .fail_begin = scenario == 1, .fail_await = scenario == 2, .expect_configured = scenario != 3 };
+        const server: config_mod.ServerConfig = .{
+            .name = "external-mcp",
+            .transport = .http,
+            .url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/mcp", .{port}),
+            .headers = &.{},
+            .oauth = .{ .redirect_url = if (scenario == 3) null else configured, .callback_timeout_seconds = timeout },
+        };
+        const result = authorize(arena, io, &server, null, null, .{
+            .callback = broker.callback(),
+            .userdata = &broker,
+            .on_authorization_url = Broker.sink,
+        });
+        // Wake the stub if an unexpected early failure left it in accept.
+        var wake = addr;
+        wake.setPort(port);
+        if (wake.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
+        worker.join();
+        joined = true;
+        try testing.expect(stub.ok);
+        try testing.expect(broker.valid);
+        if (scenario == 0) {
+            const outcome = try result;
+            try testing.expectEqual(CacheAction.stored, outcome.cache_action);
+            try testing.expectEqualStrings("external-token", outcome.grant.access_token);
+            try testing.expectEqualStrings("external-refresh", outcome.grant.refresh_token.?);
+            try testing.expectEqualStrings("external-client", outcome.grant.client_id);
+            try testing.expectEqualStrings(broker.url, outcome.authorization_url.?);
+        } else if (scenario == 1) {
+            try testing.expectError(error.BrokerBeginFailed, result);
+        } else if (scenario == 2) {
+            try testing.expectError(error.OAuthConsentTimeout, result);
+        } else {
+            try testing.expectError(error.InvalidGrant, result);
+        }
+        try testing.expect(if (scenario == 1) broker.stage == .selected else broker.stage == .ended);
+        const registration = try std.json.parseFromSliceLeaky(std.json.Value, arena, stub.registration[0..stub.registration_len], .{});
+        const registered_uris = registration.object.get("redirect_uris").?.array.items;
+        try testing.expectEqual(@as(usize, 1), registered_uris.len);
+        try testing.expectEqualStrings(redirect, registered_uris[0].string);
+        if (scenario != 1) {
+            const query_start = std.mem.indexOfScalar(u8, broker.url, '?').?;
+            const query = broker.url[query_start + 1 ..];
+            try testing.expectEqualStrings(redirect, try Fields.get(arena, query, "redirect_uri"));
+            try testing.expectEqualStrings(broker.state[0..broker.state_len], try Fields.get(arena, query, "state"));
+            try testing.expectEqualStrings("S256", try Fields.get(arena, query, "code_challenge_method"));
+            if (scenario == 0 or scenario == 3) {
+                const form = stub.token[0..stub.token_len];
+                try testing.expectEqualStrings("authorization_code", try Fields.get(arena, form, "grant_type"));
+                try testing.expectEqualStrings("external-code", try Fields.get(arena, form, "code"));
+                try testing.expectEqualStrings("external-client", try Fields.get(arena, form, "client_id"));
+                try testing.expectEqualStrings(redirect, try Fields.get(arena, form, "redirect_uri"));
+                const verifier = try Fields.get(arena, form, "code_verifier");
+                var hash: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(verifier, &hash, .{});
+                try testing.expectEqualStrings(try base64UrlNoPad(arena, &hash), try Fields.get(arena, query, "code_challenge"));
+            }
+        }
+    }
 }
 
 test "authorize: expired cache refreshes via token endpoint" {

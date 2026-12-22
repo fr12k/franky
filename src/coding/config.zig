@@ -1647,10 +1647,17 @@ pub fn resolve(
     // each external MCP server, discover their tools, and append
     // them to the tool set. Tools are namespaced as `server__tool`.
     var mcp_client_ptr: ?*mcp_mod.McpClient = null;
-    var io_mut = io;
     const final_with_mcp = try discoverMcpTools(a, io, cfg, environ_map, all_final_tools, &mcp_client_ptr, .{ .authorize = .{
         .on_authorization_url = mcpOAuthStderrSink,
-        .userdata = &io_mut,
+        // The consent sink only receives `userdata` + strings, so the
+        // `io` handle is handed over through the userdata slot. It is
+        // arena-allocated (mirrors `faux_ptr` / `preset_registry`
+        // above) rather than `&io_mut` from this frame: the sink
+        // contract promises one call per consent attempt but not that
+        // the call is synchronous with `resolve()`, so a pointer to a
+        // `resolve()` stack local is a latent dangling pointer. See
+        // `mcpOAuthIoSlot`.
+        .userdata = try mcpOAuthIoSlot(a, io),
         .interactive = true,
     } });
 
@@ -1974,6 +1981,22 @@ fn mcpToolsOnly(allocator: std.mem.Allocator, tools: []const at.AgentTool) []con
     return out;
 }
 
+/// Reserve a stable, allocator-owned `std.Io` slot to hand to the MCP
+/// OAuth consent sink through its `userdata` parameter.
+///
+/// The sink signature (`on_authorization_url`) carries no `io`
+/// argument, so the handle must travel in `userdata`. Returning the
+/// pointer from this helper makes the lifetime explicit: Zig rejects
+/// returning the address of a frame local, so the slot is necessarily
+/// allocator-owned and stays valid after the registering frame returns.
+/// The resolver passes it its arena, which lives for the whole
+/// `ResolvedConfig` lifetime.
+fn mcpOAuthIoSlot(a: std.mem.Allocator, io: std.Io) !*std.Io {
+    const slot = try a.create(std.Io);
+    slot.* = io;
+    return slot;
+}
+
 /// Default MCP OAuth consent sink for terminal modes (TUI/print):
 /// print the authorization URL to stderr. The URL carries the PKCE
 /// challenge + state — safe to display, never a credential.
@@ -1983,12 +2006,28 @@ fn mcpOAuthStderrSink(
     url: []const u8,
     timeout_seconds: u32,
 ) void {
-    const io_ptr: *std.Io = @ptrCast(@alignCast(userdata.?));
-    const io = io_ptr.*;
-    var stderr_buf: [256]u8 = undefined;
-    var sw = std.Io.File.stderr().writer(io, &stderr_buf);
-    sw.interface.print("franky: authorize MCP server '{s}' (expires in {d}s):\n{s}\n", .{ server_name, timeout_seconds, url }) catch return;
-    sw.interface.flush() catch return;
+    writeMcpOAuthPrompt(userdata, std.Io.File.stderr(), server_name, url, timeout_seconds);
+}
+
+fn writeMcpOAuthPrompt(
+    userdata: ?*anyopaque,
+    output: std.Io.File,
+    server_name: []const u8,
+    url: []const u8,
+    timeout_seconds: u32,
+) void {
+    // A missing userdata would make `.?` panic inside a `void`
+    // callback — i.e. take the whole session down over a prompt.
+    // Warn and drop the prompt instead.
+    const raw = userdata orelse {
+        ai.log.log(.warn, "mcp-oauth", "consent", "consent sink for {s} invoked without an io slot", .{server_name});
+        return;
+    };
+    const io_ptr: *std.Io = @ptrCast(@alignCast(raw));
+    var buf: [256]u8 = undefined;
+    var writer = output.writerStreaming(io_ptr.*, &buf);
+    writer.interface.print("franky: authorize MCP server '{s}' (expires in {d}s):\n{s}\n", .{ server_name, timeout_seconds, url }) catch return;
+    writer.interface.flush() catch return;
 }
 
 /// Return a copy of `tools` with every `mcp__*` entry removed.
@@ -2072,6 +2111,53 @@ pub fn discoverMcpTools(
 
 const testing = std.testing;
 const test_h = @import("../test_helpers.zig");
+
+test "mcpOAuthIoSlot: slot is allocator-owned and round-trips through the sink" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Register the slot the way `resolve()` does, from a frame that is
+    // gone by the time we use it. The pre-fix call site passed
+    // `&io_mut` — a pointer into the registering frame, i.e. the same
+    // address with a dead lifetime once `resolve()` returned.
+    const slot = blk: {
+        const stack_local = io;
+        const s = try mcpOAuthIoSlot(a, stack_local);
+        // The slot must be its own storage, not an alias of the frame
+        // local it was seeded from.
+        try testing.expect(@intFromPtr(s) != @intFromPtr(&stack_local));
+        break :blk s;
+    };
+
+    // Exercise the recovered I/O handle with a URL longer than the
+    // writer's buffer, without emitting a consent prompt to test stderr.
+    const filler: [300]u8 = @splat('x');
+    const long_url = "https://as.example/authorize?response_type=code&client_id=cid&state=abc&code_challenge=" ++ filler;
+    const expected = "franky: authorize MCP server 'demo' (expires in 30s):\n" ++ long_url ++ "\n";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = "oauth-prompt.txt";
+    {
+        const file = try tmp.dir.createFile(io, path, .{});
+        defer file.close(io);
+        writeMcpOAuthPrompt(slot, file, "demo", long_url, 30);
+    }
+    const actual = try tmp.dir.readFileAlloc(io, path, a, .limited(expected.len + 1));
+    try testing.expectEqualStrings(expected, actual);
+}
+
+test "mcpOAuthStderrSink: null userdata warns instead of panicking" {
+    // `resolve()` hands the sink an arena-owned io slot, but a caller
+    // could reasonably forget it. The sink returns `void` and runs on
+    // the discovery thread — an unwrapped `userdata.?` would panic
+    // there and take the session down over a prompt.
+    mcpOAuthStderrSink(null, "demo", "https://as.example/authorize?state=s", 30);
+}
 
 test "resolveLogLevel: CLI flag wins over env" {
     var map = std.process.Environ.Map.init(testing.allocator);

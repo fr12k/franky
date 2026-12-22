@@ -116,6 +116,7 @@ test {
     _ = modes.print;
     _ = modes.rpc;
     _ = modes.proxy;
+    _ = @import("modes/mcp_oauth_startup.zig");
     _ = session;
     _ = cli; // backward compat alias
     _ = settings; // backward compat alias

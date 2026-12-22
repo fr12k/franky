@@ -71,6 +71,7 @@ const extensions_mod = franky.coding.extensions;
 const ext_catalog = franky.coding.extensions_builtin.catalog;
 const review_mod = @import("../review.zig");
 const sse_mod = @import("../sse.zig");
+const oauth_startup = @import("mcp_oauth_startup.zig");
 const a2ui_render_tool = @import("../tools/a2ui_render.zig");
 const compression_mod = franky.coding.compression;
 const config_mod = franky.coding.config.resolver;
@@ -164,14 +165,6 @@ pub fn run(
     cfg: *cli_mod.Config,
     original_argv: []const []const u8,
 ) !void {
-    var session: Session = undefined;
-    try initSession(&session, allocator, io, environ, environ_map, cfg, original_argv);
-    defer session.deinit();
-
-    // v1.18.0 — re-init the logger to a per-session path now that
-    // we know the session id. Best-effort; falls through on failure.
-    print_mode.maybeReinitLoggerForSession(allocator, io, cfg, environ_map, session.session_id);
-
     const port = cfg.proxy_port orelse default_port;
     var addr = std.Io.net.IpAddress.parseIp4(default_host, port) catch return error.BindFailed;
     var server = std.Io.net.IpAddress.listen(&addr, io, .{
@@ -193,6 +186,23 @@ pub fn run(
     var sw = std.Io.File.stderr().writer(io, &.{});
     sw.interface.writeAll(banner) catch {};
     sw.interface.flush() catch {};
+
+    // Serve only the startup OAuth UI while the session is being built.
+    // Its capability is delivered via stderr, not through the proxy socket.
+    var random: [32]u8 = undefined;
+    try io.randomSecure(&random);
+    var secret_buf: [std.base64.url_safe_no_pad.Encoder.calcSize(32)]u8 = undefined;
+    const secret = std.base64.url_safe_no_pad.Encoder.encode(&secret_buf, &random);
+    var startup = try oauth_startup.Service.init(io, allocator, &server, server.socket.address.getPort(), secret);
+    defer startup.deinit();
+    var session: Session = undefined;
+    {
+        try startup.start();
+        defer startup.stop();
+        try initSessionWithOAuth(&session, allocator, io, environ, environ_map, cfg, original_argv, &startup);
+    }
+    defer session.deinit();
+    print_mode.maybeReinitLoggerForSession(allocator, io, cfg, environ_map, session.session_id);
 
     // v3.2 — orchestrator registration.
     const orchestrator_url: ?[]const u8 = cfg.register_url orelse
@@ -821,6 +831,19 @@ pub fn initSession(
     cfg: *cli_mod.Config,
     original_argv: []const []const u8,
 ) !void {
+    return initSessionWithOAuth(session, allocator, io, environ, environ_map, cfg, original_argv, null);
+}
+
+fn initSessionWithOAuth(
+    session: *Session,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: std.process.Environ,
+    environ_map: *std.process.Environ.Map,
+    cfg: *cli_mod.Config,
+    original_argv: []const []const u8,
+    startup: ?*oauth_startup.Service,
+) !void {
     // Apply env-var overrides (`FRANKY_MCP_CODE_MODE`, timeouts, etc.)
     // matching print mode's `config_mod.resolve()`.
     config_mod.applyEnvOverrides(cfg, environ_map);
@@ -1074,8 +1097,9 @@ pub fn initSession(
             session.tools,
             &session.mcp_client,
             .{ .authorize = .{
-                .on_authorization_url = mcpOAuthAuthorizationSink,
-                .userdata = session,
+                .on_authorization_url = if (startup != null) oauth_startup.Service.sink else mcpOAuthAuthorizationSink,
+                .userdata = if (startup) |s| @ptrCast(s) else @ptrCast(session),
+                .callback = if (startup) |s| s.callBack() else null,
             } },
         );
     }
@@ -2222,6 +2246,10 @@ fn handleConnection(arg: ConnArg) void {
     // probe can never hijack a stream.
     if (std.mem.eql(u8, req.method, "HEAD")) req.method = "GET";
 
+    if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/mcp/oauth/status")) {
+        sse_mod.respondJson(&stream, arg.io, 200, "{\"ready\":true}");
+        return;
+    }
     if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/health")) {
         sse_mod.respondJson(&stream, arg.io, 200, "{\"ok\":true}");
         return;
