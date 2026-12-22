@@ -42,9 +42,6 @@ const validateGraph = a2ui_mod.validateGraph;
 const mergeJson = a2ui_mod.mergeJson;
 const pointerAppendString = a2ui_mod.pointerAppendString;
 const validBoundPointer = a2ui_mod.validBoundPointer;
-const validSingleBinding = a2ui_mod.validSingleBinding;
-const validEditableBinding = a2ui_mod.validEditableBinding;
-const validateDynamicString = a2ui_mod.validateDynamicString;
 const known_components = a2ui_mod.known_components;
 const tableBinding = a2ui_mod.table.tableBinding;
 

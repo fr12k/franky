@@ -25,7 +25,6 @@ const at = agent.types;
 const tools_mod = franky.coding.tools;
 const cli_mod = franky.coding.cli;
 const settings_mod = franky.coding.settings;
-const profiles_mod = franky.coding.profiles;
 const auth_mod = franky.coding.auth;
 const models_mod = franky.coding.models;
 const role_mod = franky.coding.role;
@@ -291,31 +290,10 @@ pub const SkillsState = struct {
 /// Describes one env var that maps to a `cli.Config` field.
 /// The comptime loop in `resolve` iterates this table and sets
 /// the field when it is still at its default value.
-const EnvOverride = struct {
-    env_name: []const u8,
-    /// Field name within cli.Config — used for comptime reflection.
-    /// Set to "" for env vars that are handled specially (not a field).
-    field_name: []const u8,
-};
-
-/// Env vars that overlay onto cli.Config fields.
-/// Adding a new env var is a one-line addition here.
-const env_overrides = [_]EnvOverride{
-    .{ .env_name = "FRANKY_LOG", .field_name = "log_level" },
-    .{ .env_name = "FRANKY_LOG_FILE", .field_name = "log_file" },
-    .{ .env_name = "FRANKY_LOG_PER_SESSION", .field_name = "log_per_session" },
-    .{ .env_name = "FRANKY_MAX_TURNS", .field_name = "max_turns" },
-    .{ .env_name = "FRANKY_HTTP_TRACE_DIR", .field_name = "http_trace_dir" },
-    .{ .env_name = "FRANKY_CONNECT_TIMEOUT_MS", .field_name = "connect_timeout_ms" },
-    .{ .env_name = "FRANKY_UPLOAD_TIMEOUT_MS", .field_name = "upload_timeout_ms" },
-    .{ .env_name = "FRANKY_FIRST_BYTE_TIMEOUT_MS", .field_name = "first_byte_timeout_ms" },
-    .{ .env_name = "FRANKY_EVENT_GAP_TIMEOUT_MS", .field_name = "event_gap_timeout_ms" },
-    .{ .env_name = "FRANKY_DEBUG", .field_name = "" }, // handled specially
-    .{ .env_name = "FRANKY_BASH_SPILL_DIR", .field_name = "" }, // handled in bash init
-};
-
 /// Apply env-var overrides onto `cfg` for fields still at default.
-/// Uses the comptime table above.
+/// Each env var is checked individually (no comptime reflection —
+/// inline-for over a table with runtime control flow doesn't
+/// suspend cleanly).
 pub fn applyEnvOverrides(cfg: *cli_mod.Config, map: *const std.process.Environ.Map) void {
     // Process each env var entry individually (no inline for with runtime control flow).
     {
@@ -1669,7 +1647,19 @@ pub fn resolve(
     // each external MCP server, discover their tools, and append
     // them to the tool set. Tools are namespaced as `server__tool`.
     var mcp_client_ptr: ?*mcp_mod.McpClient = null;
-    const final_with_mcp = try discoverMcpTools(a, io, cfg, environ_map, all_final_tools, &mcp_client_ptr);
+    const final_with_mcp = try discoverMcpTools(a, io, cfg, environ_map, all_final_tools, &mcp_client_ptr, .{ .authorize = .{
+        .on_authorization_url = mcpOAuthStderrSink,
+        // The consent sink only receives `userdata` + strings, so the
+        // `io` handle is handed over through the userdata slot. It is
+        // arena-allocated (mirrors `faux_ptr` / `preset_registry`
+        // above) rather than `&io_mut` from this frame: the sink
+        // contract promises one call per consent attempt but not that
+        // the call is synchronous with `resolve()`, so a pointer to a
+        // `resolve()` stack local is a latent dangling pointer. See
+        // `mcpOAuthIoSlot`.
+        .userdata = try mcpOAuthIoSlot(a, io),
+        .interactive = true,
+    } });
 
     // v3.x — auto-mode MCP pre-filter: remove MCP tools that the
     // classifier would block (not in the safe allow-list) AND that
@@ -1991,6 +1981,55 @@ fn mcpToolsOnly(allocator: std.mem.Allocator, tools: []const at.AgentTool) []con
     return out;
 }
 
+/// Reserve a stable, allocator-owned `std.Io` slot to hand to the MCP
+/// OAuth consent sink through its `userdata` parameter.
+///
+/// The sink signature (`on_authorization_url`) carries no `io`
+/// argument, so the handle must travel in `userdata`. Returning the
+/// pointer from this helper makes the lifetime explicit: Zig rejects
+/// returning the address of a frame local, so the slot is necessarily
+/// allocator-owned and stays valid after the registering frame returns.
+/// The resolver passes it its arena, which lives for the whole
+/// `ResolvedConfig` lifetime.
+fn mcpOAuthIoSlot(a: std.mem.Allocator, io: std.Io) !*std.Io {
+    const slot = try a.create(std.Io);
+    slot.* = io;
+    return slot;
+}
+
+/// Default MCP OAuth consent sink for terminal modes (TUI/print):
+/// print the authorization URL to stderr. The URL carries the PKCE
+/// challenge + state — safe to display, never a credential.
+fn mcpOAuthStderrSink(
+    userdata: ?*anyopaque,
+    server_name: []const u8,
+    url: []const u8,
+    timeout_seconds: u32,
+) void {
+    writeMcpOAuthPrompt(userdata, std.Io.File.stderr(), server_name, url, timeout_seconds);
+}
+
+fn writeMcpOAuthPrompt(
+    userdata: ?*anyopaque,
+    output: std.Io.File,
+    server_name: []const u8,
+    url: []const u8,
+    timeout_seconds: u32,
+) void {
+    // A missing userdata would make `.?` panic inside a `void`
+    // callback — i.e. take the whole session down over a prompt.
+    // Warn and drop the prompt instead.
+    const raw = userdata orelse {
+        ai.log.log(.warn, "mcp-oauth", "consent", "consent sink for {s} invoked without an io slot", .{server_name});
+        return;
+    };
+    const io_ptr: *std.Io = @ptrCast(@alignCast(raw));
+    var buf: [256]u8 = undefined;
+    var writer = output.writerStreaming(io_ptr.*, &buf);
+    writer.interface.print("franky: authorize MCP server '{s}' (expires in {d}s):\n{s}\n", .{ server_name, timeout_seconds, url }) catch return;
+    writer.interface.flush() catch return;
+}
+
 /// Return a copy of `tools` with every `mcp__*` entry removed.
 fn stripMcpTools(allocator: std.mem.Allocator, tools: []const at.AgentTool) ![]at.AgentTool {
     var out: std.ArrayList(at.AgentTool) = .empty;
@@ -2006,6 +2045,9 @@ fn stripMcpTools(allocator: std.mem.Allocator, tools: []const at.AgentTool) ![]a
 /// tools from external servers, and appends them to `base_tools`.
 /// Returns the combined tool slice and sets `mcp_client_ptr` if any
 /// MCP tools were found. All allocation on `arena`.
+/// `mcp_options` carries the OAuth cache-dir + per-mode consent sink;
+/// pass `.{}` for the defaults (no sink → the authorization URL is
+/// logged).
 pub fn discoverMcpTools(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -2013,6 +2055,7 @@ pub fn discoverMcpTools(
     environ_map: *const std.process.Environ.Map,
     base_tools: []const at.AgentTool,
     mcp_client_ptr: *?*mcp_mod.McpClient,
+    mcp_options: mcp_mod.client.McpOptions,
 ) ![]const at.AgentTool {
     mcp_client_ptr.* = null;
 
@@ -2032,6 +2075,13 @@ pub fn discoverMcpTools(
         return base_tools;
     }
 
+    // Resolve the OAuth token cache dir once (env → FRANKY_HOME →
+    // HOME fallback; null → cache off, tokens live for the session).
+    var opts = mcp_options;
+    if (opts.cache_dir == null) {
+        opts.cache_dir = mcp_mod.oauth.resolveCacheDir(arena, environ_map) catch null;
+    }
+
     var mcp_cancel: ai.stream.Cancel = .{};
     const mcp_client = try arena.create(mcp_mod.McpClient);
     const mcp_tools = mcp_mod.client.discoverTools(
@@ -2041,6 +2091,7 @@ pub fn discoverMcpTools(
         environ_map,
         &mcp_cancel,
         mcp_client,
+        opts,
     ) catch |err| {
         ai.log.log(.err, "mcp", "discover", "discoverTools failed: {s}", .{@errorName(err)});
         return base_tools;
@@ -2060,6 +2111,53 @@ pub fn discoverMcpTools(
 
 const testing = std.testing;
 const test_h = @import("../test_helpers.zig");
+
+test "mcpOAuthIoSlot: slot is allocator-owned and round-trips through the sink" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Register the slot the way `resolve()` does, from a frame that is
+    // gone by the time we use it. The pre-fix call site passed
+    // `&io_mut` — a pointer into the registering frame, i.e. the same
+    // address with a dead lifetime once `resolve()` returned.
+    const slot = blk: {
+        const stack_local = io;
+        const s = try mcpOAuthIoSlot(a, stack_local);
+        // The slot must be its own storage, not an alias of the frame
+        // local it was seeded from.
+        try testing.expect(@intFromPtr(s) != @intFromPtr(&stack_local));
+        break :blk s;
+    };
+
+    // Exercise the recovered I/O handle with a URL longer than the
+    // writer's buffer, without emitting a consent prompt to test stderr.
+    const filler: [300]u8 = @splat('x');
+    const long_url = "https://as.example/authorize?response_type=code&client_id=cid&state=abc&code_challenge=" ++ filler;
+    const expected = "franky: authorize MCP server 'demo' (expires in 30s):\n" ++ long_url ++ "\n";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = "oauth-prompt.txt";
+    {
+        const file = try tmp.dir.createFile(io, path, .{});
+        defer file.close(io);
+        writeMcpOAuthPrompt(slot, file, "demo", long_url, 30);
+    }
+    const actual = try tmp.dir.readFileAlloc(io, path, a, .limited(expected.len + 1));
+    try testing.expectEqualStrings(expected, actual);
+}
+
+test "mcpOAuthStderrSink: null userdata warns instead of panicking" {
+    // `resolve()` hands the sink an arena-owned io slot, but a caller
+    // could reasonably forget it. The sink returns `void` and runs on
+    // the discovery thread — an unwrapped `userdata.?` would panic
+    // there and take the session down over a prompt.
+    mcpOAuthStderrSink(null, "demo", "https://as.example/authorize?state=s", 30);
+}
 
 test "resolveLogLevel: CLI flag wins over env" {
     var map = std.process.Environ.Map.init(testing.allocator);

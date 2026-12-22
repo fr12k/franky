@@ -212,6 +212,38 @@ const Markdown = (function () {
     return { render: render, sanitizeUrl: sanitizeUrl, escapeHtml: escapeHtml };
 })();
 
+// ─── OAuth authorization URL gate ─────────────────────────────
+//
+// An `oauth_authorization` SSE frame carries the authorization URL
+// straight from an MCP server's discovery metadata (RFC 8414 /
+// RFC 9728) — i.e. from a host we do not control — and the consent
+// banner renders it as a clickable link. Unvalidated that is an
+// XSS sink: a `javascript:` / `data:` href executes in the dashboard
+// origin (a destructive MCP server can simply *claim* to need
+// OAuth), and a remote `http://` endpoint puts the PKCE challenge +
+// state on the wire in cleartext.
+//
+// Policy: `https://` to any host, plus plain `http://` restricted to
+// a loopback host (127.0.0.1 / [::1] / localhost). Loopback http is
+// the shape local and stub authorization servers use during
+// development, and the shape the loopback redirect receiver serves —
+// so rejecting it would break local consent flows. Everything else
+// is refused and the banner degrades to non-clickable text.
+//
+// Mirrors the server-side http(s)-only check in
+// `src/coding/mcp/oauth.zig:openBrowser`; keep the two in step.
+function isSafeOAuthUrl(url) {
+    if (typeof url !== 'string') return false;
+    const u = url.trim();
+    // https to any non-empty host.
+    if (/^https:\/\/[^\s/]/i.test(u)) return true;
+    // http only for a loopback authority: the host must be followed by
+    // a port, a path, or end-of-string — so `localhost.evil.example`
+    // and `127.0.0.1.evil.example` are rejected, not prefix-matched.
+    if (/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?([/?#]|$)/i.test(u)) return true;
+    return false;
+}
+
 // ─── Prism syntax highlighting (v1.30.0) ──────────────────────
 //
 // Runs Prism.highlightElement on every <code> block inside the
@@ -2289,6 +2321,47 @@ function highlightCodeBlocks(container) {
             if (!data) return;
             setStatusLine('retry ' + data.attempt + ' (' + data.reason + '…)');
             startStatusLineTimer();
+        });
+
+        // MCP OAuth consent prompt — render a clickable banner; the
+        // user consents in a new tab and the loopback receiver
+        // completes the flow. Dismissed automatically when any
+        // subsequent event for the same server arrives (the consent
+        // finished or timed out server-side).
+        listen('oauth_authorization', (data) => {
+            noteEvent();
+            if (!data || !data.url) return;
+            // The URL comes from the remote server's own discovery
+            // metadata — validate the scheme before it becomes an href
+            // (see `isSafeOAuthUrl`).
+            const safe = isSafeOAuthUrl(data.url);
+            const serverName = String(data.server_name || '?');
+            const banner = document.createElement('div');
+            banner.className = 'message message-system oauth-banner' + (safe ? '' : ' is-error');
+            const note = document.createElement('span');
+            note.className = 'oauth-note';
+            note.textContent = ' (expires in ' + (data.expires_in_s || '?') + 's)';
+            if (safe) {
+                const link = document.createElement('a');
+                link.href = data.url.trim();
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.textContent = 'Authorize MCP server \u2039' + serverName + '\u203a';
+                banner.appendChild(link);
+            } else {
+                // Refused: show text, never a link — an unsafe href must
+                // not reach the DOM. Surface the whole URL as *text* so
+                // the operator can see what the server tried to plant.
+                const msg = document.createElement('span');
+                msg.className = 'oauth-note';
+                msg.textContent = 'Refused unsafe OAuth authorization URL from MCP server \u2039' +
+                    serverName + '\u203a (only https, or http to loopback, is allowed): ' +
+                    String(data.url).slice(0, 200);
+                banner.appendChild(msg);
+            }
+            banner.appendChild(note);
+            conversation.appendChild(banner);
+            scrollToBottom(true);
         });
 
         listen('ping', () => { noteEvent(); });

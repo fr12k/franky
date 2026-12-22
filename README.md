@@ -273,6 +273,90 @@ MCP tools are also available to subagents via the `mcp` preset
 (`subagent preset=mcp prompt="..."`), which keeps large MCP
 tool schemas out of the main agent's context window.
 
+#### OAuth 2.1 (PKCE) for protected MCP servers
+
+Servers that require OAuth (Atlassian, etc.) are supported via the
+optional `"oauth"` block on a server definition. Franky implements
+OAuth 2.1 authorization-code + PKCE with a loopback redirect receiver,
+RFC 8414/9728 discovery, RFC 7591 dynamic registration, proactive
+refresh, and a 401 → refresh → single-retry path in `callTool`.
+
+```json
+{
+  "mcpServers": {
+    "atlassian": {
+      "type": "http",
+      "url": "https://mcp.atlassian.com/v2/mcp",
+      "oauth": {}
+    }
+  }
+}
+```
+
+An **empty `"oauth": {}`** object means *dynamic registration* — franky
+registers a public client with the authorization server on first use and
+opens the consent URL. Provide explicit credentials to use a
+pre-registered client instead (values support `${VAR}` substitution):
+
+```json
+"oauth": {
+  "client_id": "franky-dev",
+  "client_secret": "${MCP_CLIENT_SECRET}",
+  "scopes": ["read", "write"],
+  "callback_timeout_seconds": 120,
+  "open_browser": true
+}
+```
+
+- `client_id` / `client_secret` — pre-registered client (env-expanded).
+- `client_id_metadata_document` — URL of a client-metadata document
+  (alternative to a registered `client_id`).
+- `redirect_url` — override the loopback redirect (must be 127.0.0.1 /
+  localhost); default is an ephemeral 127.0.0.1 port.
+- `scopes` — narrow the granted scopes (empty = server default).
+- `callback_timeout_seconds` — how long consent waits (default 120).
+- `open_browser` — auto-open the consent URL in the OS browser
+  (interactive mode only); otherwise the URL is surfaced for you to open.
+
+**Token cache.** Access/refresh tokens (plus the client registration)
+are cached as `$FRANKY_MCP_TOKEN_DIR/<server>.json` with `0600`
+permissions, resolved in this order:
+
+1. `$FRANKY_MCP_TOKEN_DIR`
+2. `$FRANKY_HOME/mcp-oauth` (when `FRANKY_HOME` is set)
+3. `~/.franky/mcp-oauth`
+
+Set `FRANKY_MCP_TOKEN_DIR` to relocate the cache (e.g. a sandbox mount).
+
+**Headless / sandbox.** In proxy mode, forward the proxy port to the same
+host port (for example `sbx ports franky --publish 8787:8787`). When consent
+is needed, open the startup URL printed to stderr on the browser host and
+click the authorization link. The callback uses the same forwarded port,
+for example `http://127.0.0.1:8787/mcp/oauth/atlassian/callback`. The URL
+printed to stderr contains a short-lived secret: keep logs private and do
+not share it. Consent is sequential; the startup page reloads once MCP
+initialization finishes. A configured `redirect_url`, if provided, must
+exactly match the generated callback URI in proxy mode.
+
+The proxy listens on all interfaces and is not authenticated. Restrict
+network access to trusted users; the startup secret does not secure the
+rest of the proxy. If port forwarding is unavailable, an alternative is to
+run the standalone flow **on the browser host** with the same MCP config:
+
+```sh
+franky mcp-oauth-login --mcp-configs atlassian.json atlassian
+```
+
+Open the printed URL on that host. The command stores the grant and exits;
+no session is started. Make the resulting cache directory available inside
+the sandbox, for example via a private mount and `FRANKY_MCP_TOKEN_DIR` on
+both sides. Treat the cache as a secret: it contains access and refresh
+tokens. Run franky in the sandbox after the host login completes.
+
+Discovery, registration and token requests have a 30-second HTTP timeout;
+this is separate from `callback_timeout_seconds`, which only starts once
+the authorization URL has been produced.
+
 ### Capability roles (§5.10)
 
 A **role** is a coarse capability tier picked at session init. It
@@ -446,6 +530,7 @@ Full list: `franky --help`. Highlights:
 | `GOOGLE_API_KEY` / `GEMINI_API_KEY` | Google Gemini fallback |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Vertex AI service-account JSON path |
 | `FRANKY_HOME` | Session dir root (default: `~/.franky`) |
+| `FRANKY_MCP_TOKEN_DIR` | OAuth token cache dir for MCP servers (default: `$FRANKY_HOME/mcp-oauth` or `~/.franky/mcp-oauth`) |
 | `FRANKY_LOG` | Log level: `error` / `warn` / `info` / `debug` / `trace` |
 | `FRANKY_LOG_FILE` | Override `--log-file` |
 | `FRANKY_DEBUG` | `1` or `true` → debug level |

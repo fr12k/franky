@@ -11,7 +11,6 @@ const ai = franky.ai;
 const box_client = franky.franky_box.box_client;
 const cli_mod = franky.coding.cli;
 const proxy = @import("proxy.zig");
-const at = franky.agent.types;
 
 pub const RunError = error{
     MissingInboxServer,

@@ -294,20 +294,13 @@ test "mode proxy: faux provider serves POST /prompt and GET /transcript" {
     }) catch return error.SkipZigTest;
     defer child.kill(io);
 
-    // Poll until the proxy binds (~5 second budget).
+    // A bound socket can still be serving only the OAuth startup UI.
+    // Wait for the normal proxy's health route before sending the prompt.
     const deadline = franky.ai.stream.nowMillis() + 5_000;
-    var connected = false;
-    while (franky.ai.stream.nowMillis() < deadline) {
-        var addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", proxy_port) catch continue;
-        var stream = std.Io.net.IpAddress.connect(&addr, io, .{ .mode = .stream }) catch {
-            std.Io.sleep(io, std.Io.Duration{ .nanoseconds = 100_000_000 }, .real) catch {};
-            continue;
-        };
-        stream.close(io);
-        connected = true;
-        break;
+    while (!proxyReady(io, proxy_port)) {
+        if (franky.ai.stream.nowMillis() >= deadline) return error.ProxyNotReady;
+        try std.Io.sleep(io, .{ .nanoseconds = 100_000_000 }, .real);
     }
-    if (!connected) return error.SkipZigTest;
 
     // POST /prompt — plain-text body.
     {
@@ -377,4 +370,17 @@ test "mode proxy: faux provider serves POST /prompt and GET /transcript" {
         try testing.expect(std.mem.indexOf(u8, transcript_resp, "HTTP/1.1 200") != null);
         try testing.expect(std.mem.indexOf(u8, transcript_resp, "messages") != null);
     }
+}
+
+fn proxyReady(io: std.Io, port: u16) bool {
+    const addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch return false;
+    var stream = std.Io.net.IpAddress.connect(&addr, io, .{ .mode = .stream }) catch return false;
+    defer stream.close(io);
+    var writer = stream.writer(io, &.{});
+    writer.interface.writeAll("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") catch return false;
+    writer.interface.flush() catch return false;
+    var buf: [64]u8 = undefined;
+    var reader = stream.reader(io, &buf);
+    const status = reader.interface.take("HTTP/1.1 200 ".len) catch return false;
+    return std.mem.eql(u8, status, "HTTP/1.1 200 ");
 }

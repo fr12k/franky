@@ -129,6 +129,14 @@ pub fn encodeEventJson(allocator: std.mem.Allocator, ev: at.AgentEvent) ![]u8 {
                 .provider_message = r.provider_message,
             });
         },
+        .oauth_authorization => |o| {
+            try buf.appendSlice(allocator, "\"kind\":\"oauth_authorization\"");
+            try appendPayloadFields(allocator, &buf, .{
+                .server_name = o.server_name,
+                .url = o.url,
+                .expires_in_s = o.expires_in_s,
+            });
+        },
     }
     try buf.append(allocator, '}');
     return try buf.toOwnedSlice(allocator);
@@ -218,6 +226,7 @@ pub fn encodeEventHtml(allocator: std.mem.Allocator, ev: at.AgentEvent) ![]u8 {
         // All named events are handled by isNamedHtmlEvent guard above.
         .turn_start, .turn_end, .agent_interrupted, .agent_error,
         .provider_retry, .message_start, .message_end,
+        .oauth_authorization,
         .tool_execution_start, .tool_execution_end, .tool_execution_update => unreachable,
     }
     return try buf.toOwnedSlice(allocator);
@@ -238,6 +247,7 @@ pub fn isNamedHtmlEvent(ev: at.AgentEvent) bool {
         .provider_retry,
         .message_start,
         .message_end,
+        .oauth_authorization,
         .tool_execution_start,
         .tool_execution_end,
         .tool_execution_update,
