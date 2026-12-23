@@ -149,6 +149,13 @@ pub const Service = struct {
     /// never pass this URL through a logger, telemetry, or a request target.
     pub fn sink(p: ?*anyopaque, name: []const u8, url: []const u8, _: u32) void {
         const self = fromOpaque(p);
+        var buf: [256]u8 = undefined;
+        var w = std.Io.File.stderr().writer(self.io, &buf);
+        self.sinkWithWriter(name, url, &w.interface) catch return;
+        w.interface.flush() catch {};
+    }
+
+    fn sinkWithWriter(self: *Service, name: []const u8, url: []const u8, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         self.mutex.lockUncancelable(self.io);
         if (!self.running.load(.acquire) or self.pending_name == null or self.code != null or self.denied or !std.mem.eql(u8, name, self.pending_name.?)) {
             self.mutex.unlock(self.io);
@@ -165,10 +172,7 @@ pub const Service = struct {
         if (self.pending_url) |old| self.allocator.free(old);
         self.pending_url = copy;
         self.mutex.unlock(self.io);
-        var buf: [256]u8 = undefined;
-        var w = std.Io.File.stderr().writer(self.io, &buf);
-        w.interface.print("MCP authorization: open http://127.0.0.1:{d}{s}#{s}\n", .{ self.port, page_path, self.secret }) catch return;
-        w.interface.flush() catch {};
+        try writer.print("MCP authorization: open http://127.0.0.1:{d}{s}#{s}\n", .{ self.port, page_path, self.secret });
     }
 
     fn awaitCallback(p: ?*anyopaque, allocator: std.mem.Allocator, io: std.Io, seconds: u32) ![]const u8 {
@@ -547,7 +551,12 @@ test "HTTP host and startup capability enforced on every path" {
     const cb = s.callBack();
     try cb.begin(cb.userdata, "example", "randomstate", 30);
     defer cb.end(cb.userdata);
-    Service.sink(&s, "example", "https://auth.example/authorize?state=randomstate", 30);
+    var output: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&output);
+    try s.sinkWithWriter("example", "https://auth.example/authorize?state=randomstate", &writer);
+    var expected_buf: [256]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&expected_buf, "MCP authorization: open http://127.0.0.1:{d}/mcp/oauth/startup#{s}\n", .{ s.port, test_secret });
+    try testing.expectEqualStrings(expected, writer.buffered());
     var badbuf: [512]u8 = undefined;
     const wrong = try std.fmt.bufPrint(&badbuf, "Host: localhost:{d}\r\nAuthorization: Bearer wrong\r\n", .{s.port});
     try expectStatus(&s, status_path, wrong, "401 Unauthorized");
