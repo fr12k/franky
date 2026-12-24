@@ -23,9 +23,13 @@ RUN wget https://github.com/fr12k/franky/releases/latest/download/franky_${TARGE
     mv franky_${TARGETOS}_${TARGETARCH} /usr/local/bin/franky && \
     chmod +x /usr/local/bin/franky
 
-RUN wget https://github.com/fr12k/soteria-guard/releases/latest/download/soteria-guard_${TARGETOS}_${TARGETARCH} && \
-    mv soteria-guard_${TARGETOS}_${TARGETARCH} /usr/local/bin/soteria-guard && \
-    chmod +x /usr/local/bin/soteria-guard
+RUN case "${TARGETARCH}" in \
+        amd64) engine_arch=x86_64 ;; \
+        arm64) engine_arch=arm64 ;; \
+        *) echo "Unsupported engine-ci architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac && \
+    wget -O /usr/local/bin/engine-ci "https://github.com/containifyci/engine-ci/releases/latest/download/engine-ci_${TARGETOS}_${engine_arch}" && \
+    chmod +x /usr/local/bin/engine-ci
 
     # Non-interactive aliases via scripts in /usr/bin so they work when franky
 # invokes bash non-interactively (docker exec, the `bash` tool, etc.).

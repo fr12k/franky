@@ -62,6 +62,8 @@ sbx create --name franky --template containifyci/claude-code shell <workspace>
 
 # Set API keys (example: Ollama — repeat for other providers)
 sbx secret set-custom -g --host ollama.com --env OLLAMA_API_KEY --value <your-key>
+# Optional: use OpenRouter for web search and fetch instead of Ollama.
+sbx secret set-custom -g --host openrouter.ai --env OPENROUTER_KEY --value <your-key>
 
 # Publish ports so the proxy web UI is reachable from the host
 sbx ports franky --publish 8787:8787
@@ -72,6 +74,13 @@ sbx run franky
 # Run sbx dashboard in another terminal to see the active sandboxes
 sbx
 ```
+
+`web_search` and `web_fetch` use OpenRouter’s Responses API when
+`OPENROUTER_KEY` (or `OPENROUTER_API_KEY`) is set, independently of the chat
+model. OpenRouter returns model-generated text and defaults to `openai/gpt-5.2`;
+set `OPENROUTER_WEB_MODEL` to override it. Without an OpenRouter key, both
+tools use Ollama as before, with `OLLAMA_API_KEY` if set. An OpenRouter
+request failure does not trigger fallback.
 
 Inside the sandbox the `settings.json` is already copied to
 `~/.franky/settings.json`, so you can start franky using any of the

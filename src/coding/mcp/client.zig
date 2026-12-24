@@ -667,6 +667,9 @@ fn callRemote(
     }
     if (environ_map) |em| {
         proxy_arena = try http_mod.setupClientFromEnv(&client, allocator, em);
+        // Forward plain HTTP requests through the proxy rather than opening a
+        // CONNECT tunnel. HTTPS still uses CONNECT via the separate proxy slot.
+        if (client.http_proxy) |proxy| proxy.supports_connect = false;
     }
 
     // Build headers: server-configured headers + content-type + accept.

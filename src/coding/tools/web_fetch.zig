@@ -1,25 +1,13 @@
-//! web_fetch tool.
-//!
-//! POST url → page title + content. Backed by the same pluggable
-//! provider model as `web_search`; shared transport, ctx, and
-//! helpers live in `web_search.zig`.
+//! OpenRouter-backed web fetch via the shared Responses API transport.
 
 const std = @import("std");
 const ct = @import("../types.zig");
 const at = ct.agent.types;
 const ai = ct.ai;
-const utils = @import("../../ai/utils.zig");
 const common = @import("common.zig");
 const web_search = @import("web_search.zig");
 
-pub const Provider = web_search.Provider;
 pub const WebSearchCtx = web_search.WebSearchCtx;
-
-fn fetchEndpoint(p: Provider) []const u8 {
-    return switch (p) {
-        .ollama => "https://ollama.com/api/web_fetch",
-    };
-}
 
 pub const parameters_json: []const u8 =
     \\{
@@ -35,7 +23,7 @@ pub const parameters_json: []const u8 =
 pub fn tool() at.AgentTool {
     return .{
         .name = "web_fetch",
-        .description = "Fetch the full content of a web page by URL. Returns the page title and main text.",
+        .description = "Fetch a web page by URL and return a model-written extraction of its main content.",
         .parameters_json = parameters_json,
         .execution_mode = .parallel,
         .execute = executeFetch,
@@ -45,7 +33,7 @@ pub fn tool() at.AgentTool {
 pub fn toolWithCtx(ctx: *const WebSearchCtx) at.AgentTool {
     return .{
         .name = "web_fetch",
-        .description = "Fetch the full content of a web page by URL. Returns the page title and main text.",
+        .description = "Fetch a web page by URL and return a model-written extraction of its main content.",
         .parameters_json = parameters_json,
         .execution_mode = .parallel,
         .ctx = @ptrCast(@constCast(ctx)),
@@ -69,24 +57,18 @@ fn executeFetch(
     const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), json_to_parse, .{});
     const root = parsed.value;
 
+    if (root != .object) return common.toolError(allocator, "invalid_args", "expected a JSON object");
     const url_v = root.object.get("url") orelse
         return common.toolError(allocator, "invalid_args", "missing url");
     if (url_v != .string) return common.toolError(allocator, "invalid_args", "url must be a string");
     const url = url_v.string;
 
-    const ctx = web_search.ctxFromSelf(self);
-    const provider: Provider = if (ctx) |c| c.provider else .ollama;
-    const api_key = web_search.resolveApiKey(ctx, provider);
-    const environ_map: ?*const std.process.Environ.Map = if (ctx) |c| c.environ_map else null;
+    const uri = std.Uri.parse(url) catch
+        return common.toolError(allocator, "invalid_args", "url must be an absolute HTTP or HTTPS URL");
+    if (uri.host == null or (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and !std.ascii.eqlIgnoreCase(uri.scheme, "http")))
+        return common.toolError(allocator, "invalid_args", "url must be an absolute HTTP or HTTPS URL");
 
-    const body = try std.json.Stringify.valueAlloc(allocator, .{ .url = url }, .{});
-    defer allocator.free(body);
-
-    const resp = web_search.doPost(allocator, io, cancel, fetchEndpoint(provider), api_key, body, environ_map) catch |e|
-        return web_search.httpError(allocator, "web_fetch", e);
-    defer allocator.free(resp);
-
-    return parseFetchResponse(allocator, resp, url);
+    return web_search.runServerTool(allocator, io, cancel, web_search.ctxFromSelf(self), "web_fetch", url, 0, parseFetchResponse);
 }
 
 fn parseFetchResponse(
@@ -121,9 +103,13 @@ fn parseFetchResponse(
     return web_search.makeTextResult(allocator, out.items);
 }
 
-// ─── tests ───────────────────────────────────────────────────────
-
 const testing = std.testing;
+
+test "tool: name and schema are correct" {
+    const t = tool();
+    try testing.expectEqualStrings("web_fetch", t.name);
+    try testing.expect(std.mem.indexOf(u8, t.parameters_json, "\"url\"") != null);
+}
 
 test "parseFetchResponse: formats title and content" {
     const gpa = testing.allocator;
@@ -136,10 +122,4 @@ test "parseFetchResponse: formats title and content" {
     const text = res.content[0].text.text;
     try testing.expect(std.mem.indexOf(u8, text, "Title: Ollama") != null);
     try testing.expect(std.mem.indexOf(u8, text, "Ollama is an open-source tool.") != null);
-}
-
-test "tool: name and schema are correct" {
-    const t = tool();
-    try testing.expectEqualStrings("web_fetch", t.name);
-    try testing.expect(std.mem.indexOf(u8, t.parameters_json, "\"url\"") != null);
 }
