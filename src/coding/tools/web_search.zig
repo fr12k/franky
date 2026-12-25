@@ -1,55 +1,17 @@
-//! web_search tool.
-//!
-//! POST query → ranked results (title, url, snippet). The companion
-//! `web_fetch` tool lives in `web_fetch.zig` and reuses this module's
-//! `Provider`, `WebSearchCtx`, and HTTP helpers.
-//!
-//! Provider abstraction — add a new one by:
-//!   1. Extending the `Provider` enum.
-//!   2. Adding a branch to `searchEndpoint` (here) and
-//!      `fetchEndpoint` (in `web_fetch.zig`), plus `envKeyName`.
-//!   All providers share the same HTTP transport (`doPost`).
-//!
-//! Currently implemented:
-//!   `ollama`  — https://ollama.com/api/{web_search,web_fetch}
-//!               Bearer token from `ctx.api_key` or `OLLAMA_API_KEY`.
+//! OpenRouter Responses API web search and shared web tool transport.
 
 const std = @import("std");
 const ct = @import("../types.zig");
 const at = ct.agent.types;
 const ai = ct.ai;
 const http_mod = @import("../../ai/http.zig");
-const utils = @import("../../ai/utils.zig");
 const common = @import("common.zig");
 
-// ─── provider abstraction ─────────────────────────────────────────
-
-pub const Provider = enum {
-    ollama,
-    // future: brave, tavily, serper, …
-};
-
-fn searchEndpoint(p: Provider) []const u8 {
-    return switch (p) {
-        .ollama => "https://ollama.com/api/web_search",
-    };
-}
-
-pub fn envKeyName(p: Provider) []const u8 {
-    return switch (p) {
-        .ollama => "OLLAMA_API_KEY",
-    };
-}
-
-// ─── ctx ─────────────────────────────────────────────────────────
+const responses_endpoint = "https://openrouter.ai/api/v1/responses";
+const default_model = "openai/gpt-5.2";
 
 pub const WebSearchCtx = struct {
-    provider: Provider = .ollama,
-    /// Pre-resolved key. When null, `execute` looks up `envKeyName(provider)`
-    /// in `environ_map`. Both may be null for anonymous access (provider may
-    /// still accept the request).
     api_key: ?[]const u8 = null,
-    /// Passed to `http.setupClientFromEnv` for proxy support.
     environ_map: ?*const std.process.Environ.Map = null,
 };
 
@@ -108,6 +70,7 @@ fn executeSearch(
     const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), json_to_parse, .{});
     const root = parsed.value;
 
+    if (root != .object) return common.toolError(allocator, "invalid_args", "expected a JSON object");
     const query_v = root.object.get("query") orelse
         return common.toolError(allocator, "invalid_args", "missing query");
     if (query_v != .string) return common.toolError(allocator, "invalid_args", "query must be a string");
@@ -118,22 +81,55 @@ fn executeSearch(
     else
         5;
 
-    const ctx = ctxFromSelf(self);
-    const provider: Provider = if (ctx) |c| c.provider else .ollama;
-    const api_key = resolveApiKey(ctx, provider);
-    const environ_map: ?*const std.process.Environ.Map = if (ctx) |c| c.environ_map else null;
+    return runServerTool(allocator, io, cancel, ctxFromSelf(self), "web_search", query, max_results, parseSearchResponse);
+}
 
-    const body = try std.json.Stringify.valueAlloc(allocator, .{
-        .query = query,
-        .max_results = max_results,
+fn buildRequest(allocator: std.mem.Allocator, model: []const u8, comptime name: []const u8, target: []const u8, max_results: u32) ![]u8 {
+    const is_search = comptime std.mem.eql(u8, name, "web_search");
+    const instructions = if (is_search)
+        "Use web search for the supplied query. Return at most the requested number of results with titles, URLs and brief snippets. Do not invent results."
+    else
+        "Use web fetch on exactly the supplied URL. Return the page title and main text as faithfully as possible. Report any fetch failure; do not invent page content.";
+    const input = if (is_search)
+        try std.fmt.allocPrint(allocator, "Result limit: {d}\nSearch query: {s}", .{ max_results, target })
+    else
+        try std.fmt.allocPrint(allocator, "URL to fetch: {s}", .{target});
+    defer allocator.free(input);
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .model = model,
+        .instructions = instructions,
+        .input = input,
+        .tools = .{.{
+            .type = "openrouter:" ++ name,
+            .parameters = if (is_search) .{ .max_results = max_results, .max_total_results = max_results } else .{ .max_uses = 1 },
+        }},
     }, .{});
+}
+
+pub fn runServerTool(allocator: std.mem.Allocator, io: std.Io, cancel: *ai.stream.Cancel, ctx: ?*const WebSearchCtx, comptime name: []const u8, target: []const u8, max_results: u32, comptime parseOllama: fn (std.mem.Allocator, []const u8, []const u8) anyerror!at.ToolResult) !at.ToolResult {
+    const environ_map = if (ctx) |c| c.environ_map else null;
+    const api_key = resolveApiKey(ctx) orelse {
+        const is_search = comptime std.mem.eql(u8, name, "web_search");
+        const body = try std.json.Stringify.valueAlloc(allocator, if (is_search)
+            .{ .query = target, .max_results = max_results }
+        else
+            .{ .url = target }, .{});
+        defer allocator.free(body);
+        const ollama_key = if (environ_map) |env| nonEmpty(env.get("OLLAMA_API_KEY")) else null;
+        const resp = doPost(allocator, io, cancel, "https://ollama.com/api/" ++ name, ollama_key, body, environ_map) catch |e| {
+            if (e == error.Unauthorized) return common.toolError(allocator, name, "Ollama rejected the web tool request (401/403); check OLLAMA_API_KEY");
+            return httpError(allocator, name, e);
+        };
+        defer allocator.free(resp);
+        return parseOllama(allocator, resp, target);
+    };
+    const model = if (environ_map) |env| nonEmpty(env.get("OPENROUTER_WEB_MODEL")) orelse default_model else default_model;
+    const body = try buildRequest(allocator, model, name, target, max_results);
     defer allocator.free(body);
-
-    const resp = doPost(allocator, io, cancel, searchEndpoint(provider), api_key, body, environ_map) catch |e|
-        return httpError(allocator, "web_search", e);
+    const resp = doPost(allocator, io, cancel, responses_endpoint, api_key, body, environ_map) catch |e|
+        return httpError(allocator, name, e);
     defer allocator.free(resp);
-
-    return parseSearchResponse(allocator, resp, query);
+    return parseResponse(allocator, resp, name ++ "_parse");
 }
 
 // ─── HTTP transport (shared with web_fetch) ──────────────────────
@@ -199,7 +195,7 @@ pub fn doPost(
         return e;
     };
 
-    const status: u16 = @intFromEnum(result.status);
+    const status: u16 = @backingInt(result.status);
     if (status == 401 or status == 403) return error.Unauthorized;
     if (status == 429) return error.RateLimited;
     if (status >= 400) return error.HttpErrorStatus;
@@ -254,27 +250,73 @@ fn parseSearchResponse(
     return makeTextResult(allocator, out.items);
 }
 
-// ─── helpers (shared with web_fetch) ─────────────────────────────
+fn parseResponse(allocator: std.mem.Allocator, body: []const u8, code: []const u8) !at.ToolResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), body, .{}) catch
+        return common.toolError(allocator, code, "invalid JSON from OpenRouter");
+    const root = parsed.value;
+    if (root == .object) {
+        if (root.object.get("error")) |err| {
+            if (err != .null) {
+                const message = strField(err, "message");
+                return common.toolError(allocator, code, if (message.len > 0) message else "OpenRouter returned an error");
+            }
+        }
+        if (root.object.get("output")) |output| {
+            if (output == .array) {
+                // Use the final message, not intermediate server-tool events.
+                var i = output.array.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const item = output.array.items[i];
+                    if (!std.mem.eql(u8, strField(item, "type"), "message")) continue;
+                    const content = item.object.get("content") orelse break;
+                    if (content != .array) break;
+                    var text: std.ArrayList(u8) = .empty;
+                    defer text.deinit(allocator);
+                    for (content.array.items) |part| {
+                        if (!std.mem.eql(u8, strField(part, "type"), "output_text")) continue;
+                        const chunk = strField(part, "text");
+                        if (chunk.len == 0) continue;
+                        if (text.items.len != 0) try text.append(allocator, '\n');
+                        try text.appendSlice(allocator, chunk);
+                    }
+                    if (text.items.len != 0) return makeTextResult(allocator, text.items);
+                    break;
+                }
+            }
+        }
+    }
+    return common.toolError(allocator, code, "OpenRouter returned no final output text");
+}
 
 pub fn ctxFromSelf(self: *const at.AgentTool) ?*const WebSearchCtx {
     const raw = self.ctx orelse return null;
     return @ptrCast(@alignCast(raw));
 }
 
-pub fn resolveApiKey(ctx: ?*const WebSearchCtx, provider: Provider) ?[]const u8 {
+fn nonEmpty(value: ?[]const u8) ?[]const u8 {
+    const text = value orelse return null;
+    return if (text.len > 0) text else null;
+}
+
+fn resolveApiKey(ctx: ?*const WebSearchCtx) ?[]const u8 {
     const c = ctx orelse return null;
-    if (c.api_key) |k| return k;
-    if (c.environ_map) |em| if (em.get(envKeyName(provider))) |k| return k;
-    return null;
+    if (nonEmpty(c.api_key)) |key| return key;
+    const env = c.environ_map orelse return null;
+    return nonEmpty(env.get("OPENROUTER_KEY")) orelse nonEmpty(env.get("OPENROUTER_API_KEY"));
 }
 
 pub fn strField(v: std.json.Value, key: []const u8) []const u8 {
+    if (v != .object) return "";
     const f = v.object.get(key) orelse return "";
     return if (f == .string) f.string else "";
 }
 
 pub fn makeTextResult(allocator: std.mem.Allocator, text: []const u8) !at.ToolResult {
     const owned = try allocator.dupe(u8, text);
+    errdefer allocator.free(owned);
     const arr = try allocator.alloc(ai.types.ContentBlock, 1);
     arr[0] = .{ .text = .{ .text = owned } };
     return .{ .content = arr };
@@ -282,7 +324,7 @@ pub fn makeTextResult(allocator: std.mem.Allocator, text: []const u8) !at.ToolRe
 
 pub fn httpError(allocator: std.mem.Allocator, code: []const u8, e: anyerror) !at.ToolResult {
     const msg: []const u8 = switch (e) {
-        error.Unauthorized => "unauthorized — set OLLAMA_API_KEY or pass --web-search-api-key",
+        error.Unauthorized => "OpenRouter rejected the web tool request (401/403); check your API key and workspace permissions",
         error.RateLimited => "rate limited — back off and retry",
         error.Timeout => "request timed out",
         error.ApiKeyTooLong => "API key exceeds 256 bytes",
@@ -294,6 +336,58 @@ pub fn httpError(allocator: std.mem.Allocator, code: []const u8, e: anyerror) !a
 // ─── tests ───────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test "OpenRouter web tools serialize distinct server tool requests" {
+    const gpa = testing.allocator;
+    const search = try buildRequest(gpa, "example/model", "web_search", "zig news", 3);
+    defer gpa.free(search);
+    try testing.expect(std.mem.indexOf(u8, search, "\"type\":\"openrouter:web_search\"") != null);
+    try testing.expect(std.mem.indexOf(u8, search, "\"max_results\":3") != null);
+    const fetch = try buildRequest(gpa, "example/model", "web_fetch", "https://example.com", 0);
+    defer gpa.free(fetch);
+    try testing.expect(std.mem.indexOf(u8, fetch, "\"type\":\"openrouter:web_fetch\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fetch, "https://example.com") != null);
+    try testing.expect(std.mem.indexOf(u8, fetch, "max_results") == null);
+}
+
+test "OpenRouter web tools return final message text" {
+    const gpa = testing.allocator;
+    const body =
+        \\{"output":[{"type":"message","content":[{"type":"output_text","text":"intermediate"}]},
+        \\{"type":"message","content":[{"type":"output_text","text":"final"},{"type":"output_text","text":"source"}]}]}
+    ;
+    var result = try parseResponse(gpa, body, "web_search_parse");
+    defer result.deinit(gpa);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("final\nsource", result.content[0].text.text);
+}
+
+test "OpenRouter web tools reject missing output" {
+    var result = try parseResponse(testing.allocator, "{\"output\":[]}", "web_fetch_parse");
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.is_error);
+}
+
+test "OpenRouter web credentials prefer explicit key then profile environment spelling" {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("OLLAMA_API_KEY", "not-used");
+    var ctx = WebSearchCtx{ .environ_map = &env };
+    try testing.expect(resolveApiKey(&ctx) == null);
+    try env.put("OPENROUTER_API_KEY", "standard");
+    try testing.expectEqualStrings("standard", resolveApiKey(&ctx).?);
+    try env.put("OPENROUTER_KEY", "profile");
+    try testing.expectEqualStrings("profile", resolveApiKey(&ctx).?);
+    ctx.api_key = "explicit";
+    try testing.expectEqualStrings("explicit", resolveApiKey(&ctx).?);
+}
+
+test "tool: name and schema are correct" {
+    const t = tool();
+    try testing.expectEqualStrings("web_search", t.name);
+    try testing.expect(std.mem.indexOf(u8, t.parameters_json, "\"query\"") != null);
+    try testing.expect(std.mem.indexOf(u8, t.parameters_json, "max_results") != null);
+}
 
 test "parseSearchResponse: formats results correctly" {
     const gpa = testing.allocator;
@@ -328,34 +422,4 @@ test "parseSearchResponse: invalid JSON returns error result" {
     defer res.deinit(gpa);
     try testing.expect(res.is_error);
     try testing.expect(std.mem.indexOf(u8, res.content[0].text.text, "web_search_parse") != null);
-}
-
-test "resolveApiKey: prefers ctx.api_key over env" {
-    var env_map = std.process.Environ.Map.init(testing.allocator);
-    defer env_map.deinit();
-    try env_map.put("OLLAMA_API_KEY", "env-key");
-
-    const ctx = WebSearchCtx{ .api_key = "direct-key", .environ_map = &env_map };
-    try testing.expectEqualStrings("direct-key", resolveApiKey(&ctx, .ollama).?);
-}
-
-test "resolveApiKey: falls back to env when api_key is null" {
-    var env_map = std.process.Environ.Map.init(testing.allocator);
-    defer env_map.deinit();
-    try env_map.put("OLLAMA_API_KEY", "env-key");
-
-    const ctx = WebSearchCtx{ .environ_map = &env_map };
-    try testing.expectEqualStrings("env-key", resolveApiKey(&ctx, .ollama).?);
-}
-
-test "resolveApiKey: returns null when neither is set" {
-    const ctx = WebSearchCtx{};
-    try testing.expect(resolveApiKey(&ctx, .ollama) == null);
-}
-
-test "tool: name and schema are correct" {
-    const t = tool();
-    try testing.expectEqualStrings("web_search", t.name);
-    try testing.expect(std.mem.indexOf(u8, t.parameters_json, "\"query\"") != null);
-    try testing.expect(std.mem.indexOf(u8, t.parameters_json, "max_results") != null);
 }
