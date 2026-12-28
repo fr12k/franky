@@ -26,8 +26,6 @@ pub const readSessionHeader = p.readSessionHeader;
 pub const freeSessionHeader = p.freeSessionHeader;
 pub const writeTranscript = p.writeTranscript;
 pub const readTranscript = p.readTranscript;
-pub const writeBranchTranscript = p.writeBranchTranscript;
-pub const readBranchTranscript = p.readBranchTranscript;
 pub const sha256Hex = p.sha256Hex;
 pub const appendContentBlockJson = p.appendContentBlockJson;
 pub const atomicWrite = p.atomicWrite;
@@ -74,7 +72,7 @@ pub fn save(
     };
 
     try writeSessionHeader(allocator, io, session_dir, header);
-    try writeTranscript(allocator, io, session_dir, transcript, header.active_branch, cost_state, header.id);
+    try writeTranscript(allocator, io, session_dir, transcript, cost_state, header.id);
 }
 
 /// Load a session from `<parent_dir>/<session_id>/`. Caller owns the
@@ -481,83 +479,6 @@ test "transcript: missing blob during load surfaces a structured error" {
     try testing.expectError(error.FileNotFound, err);
 }
 
-test "writeBranchTranscript + readBranchTranscript: round-trip preserves messages" {
-    var threaded = test_h.threadedIo();
-    defer threaded.deinit();
-    const io = threaded.io();
-    const gpa = testing.allocator;
-
-    const base = "/tmp/franky_br_rt";
-    _ = std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    defer _ = std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    try std.Io.Dir.cwd().createDirPath(io, base);
-
-    var transcript = agent_mod.loop.Transcript.init(gpa);
-    defer transcript.deinit();
-    const c = try gpa.alloc(ai.types.ContentBlock, 1);
-    c[0] = .{ .text = .{ .text = try gpa.dupe(u8, "branch test") } };
-    try transcript.append(.{ .role = .user, .content = c, .timestamp = 1 });
-
-    try writeBranchTranscript(gpa, io, base, &transcript, "experiment");
-
-    // v1.30 — verify the snapshot is written as .jsonl with a meta header.
-    const snap_path = try std.fmt.allocPrint(gpa, "{s}/transcripts/experiment.jsonl", .{base});
-    defer gpa.free(snap_path);
-    const snap_bytes = try readWholeFile(gpa, io, snap_path);
-    defer gpa.free(snap_bytes);
-    try testing.expect(std.mem.indexOf(u8, snap_bytes, "\"type\":\"meta\"") != null);
-
-    var loaded = try readBranchTranscript(gpa, io, base, "experiment");
-    defer loaded.deinit();
-    try testing.expectEqual(@as(usize, 1), loaded.messages.items.len);
-    try testing.expectEqualStrings("branch test", loaded.messages.items[0].content[0].text.text);
-}
-
-test "readBranchTranscript: missing snapshot yields FileNotFound" {
-    var threaded = test_h.threadedIo();
-    defer threaded.deinit();
-    const io = threaded.io();
-    const gpa = testing.allocator;
-
-    const base = "/tmp/franky_br_missing";
-    _ = std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    defer _ = std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    try std.Io.Dir.cwd().createDirPath(io, base);
-
-    const err = readBranchTranscript(gpa, io, base, "nonexistent");
-    try testing.expectError(error.FileNotFound, err);
-}
-
-test "writeBranchTranscript: large blocks still spill to shared objects/" {
-    var threaded = test_h.threadedIo();
-    defer threaded.deinit();
-    const io = threaded.io();
-    const gpa = testing.allocator;
-
-    const base = "/tmp/franky_br_spill";
-    _ = std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    defer _ = std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    try std.Io.Dir.cwd().createDirPath(io, base);
-
-    var transcript = agent_mod.loop.Transcript.init(gpa);
-    defer transcript.deinit();
-    const big = try gpa.alloc(u8, object_store.inline_threshold_bytes + 200);
-    defer gpa.free(big);
-    @memset(big, 'z');
-    {
-        const content = try gpa.alloc(ai.types.ContentBlock, 1);
-        content[0] = .{ .text = .{ .text = try gpa.dupe(u8, big) } };
-        try transcript.append(.{ .role = .user, .content = content, .timestamp = 1 });
-    }
-
-    try writeBranchTranscript(gpa, io, base, &transcript, "big-branch");
-
-    var loaded = try readBranchTranscript(gpa, io, base, "big-branch");
-    defer loaded.deinit();
-    try testing.expectEqual(@as(usize, 1), loaded.messages.items.len);
-    try testing.expectEqualSlices(u8, big, loaded.messages.items[0].content[0].text.text);
-}
-
 test "transcript: threshold edge — just below stays inline, at threshold spills" {
     var threaded = test_h.threadedIo();
     defer threaded.deinit();
@@ -728,7 +649,7 @@ test "assertRefsInKeep: large content block hash is verified in keep list" {
     assertRefsInKeep(gpa, &transcript, &.{hex});
 }
 
-// ─── v1.30.0 JSONL format tests ───────────────────────────────────
+// ─── JSONL format tests ───────────────────────────────────────────
 
 /// Write a minimal `session.json` under `<base>/<id>/` so `load()`
 /// can read the header. Returns the session_dir path (caller frees).
@@ -738,7 +659,7 @@ fn writeMinimalSessionHeader(allocator: std.mem.Allocator, io: std.Io, base: []c
 
     const session_json = try std.fmt.allocPrint(allocator, "{{\"version\":3,\"id\":\"{s}\",\"createdAtMs\":1,\"updatedAtMs\":1," ++
         "\"title\":\"t\",\"provider\":\"faux\",\"model\":\"faux-1\",\"api\":\"faux\"," ++
-        "\"thinkingLevel\":\"off\",\"activeBranch\":\"main\",\"systemPromptHash\":\"\"}}", .{id});
+        "\"thinkingLevel\":\"off\",\"systemPromptHash\":\"\"}}", .{id});
     defer allocator.free(session_json);
 
     const session_path = try std.fmt.allocPrint(allocator, "{s}/session.json", .{session_dir});
@@ -747,7 +668,7 @@ fn writeMinimalSessionHeader(allocator: std.mem.Allocator, io: std.Io, base: []c
     return session_dir;
 }
 
-test "v1.30: legacy .json transcript is read when .jsonl is absent" {
+test "legacy transcript files are not loaded or modified" {
     var threaded = test_h.threadedIo();
     defer threaded.deinit();
     const io = threaded.io();
@@ -770,14 +691,13 @@ test "v1.30: legacy .json transcript is read when .jsonl is absent" {
     defer gpa.free(legacy_path);
     try atomicWrite(io, legacy_path, legacy_json);
 
-    // readTranscript should find the .jsonl absent and fall back to .json.
-    var loaded = try load(gpa, io, base, "01JXLEG");
-    defer loaded.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), loaded.transcript.messages.items.len);
-    try testing.expectEqualStrings("legacy hello", loaded.transcript.messages.items[0].content[0].text.text);
+    try testing.expectError(error.FileNotFound, load(gpa, io, base, "01JXLEG"));
+    const bytes = try readWholeFile(gpa, io, legacy_path);
+    defer gpa.free(bytes);
+    try testing.expectEqualStrings(legacy_json, bytes);
 }
 
-test "v1.30: empty JSONL (meta-only) yields zero messages" {
+test "JSONL with only the format marker yields zero messages" {
     var threaded = test_h.threadedIo();
     defer threaded.deinit();
     const io = threaded.io();
@@ -793,14 +713,14 @@ test "v1.30: empty JSONL (meta-only) yields zero messages" {
 
     const jsonl_path = try std.fmt.allocPrint(gpa, "{s}/transcript.jsonl", .{session_dir});
     defer gpa.free(jsonl_path);
-    try atomicWrite(io, jsonl_path, "{\"type\":\"meta\",\"version\":4,\"branch\":\"main\"}\n");
+    try atomicWrite(io, jsonl_path, "{\"type\":\"meta\",\"version\":6}\n");
 
     var loaded = try load(gpa, io, base, "01JXEMPTY");
     defer loaded.deinit(gpa);
     try testing.expectEqual(@as(usize, 0), loaded.transcript.messages.items.len);
 }
 
-test "v1.30: truncated final line is skipped, prior messages load" {
+test "JSONL skips a truncated final line and loads prior messages" {
     var threaded = test_h.threadedIo();
     defer threaded.deinit();
     const io = threaded.io();
@@ -816,9 +736,9 @@ test "v1.30: truncated final line is skipped, prior messages load" {
 
     // Meta header + one valid message + one truncated line.
     const jsonl_content =
-        "{\"type\":\"meta\",\"version\":4,\"branch\":\"main\"}\n" ++
-        "{\"role\":\"user\",\"timestamp\":1000,\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}\n" ++
-        "{\"role\":\"assistant\",\"timestamp\":2000,\"content\":[{\"type\":\"text\",\"text\":\"trun";
+        "{\"type\":\"meta\",\"version\":6}\n" ++
+        "{\"type\":\"user\",\"timestamp\":\"1970-01-01T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n" ++
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"trun";
     const jsonl_path = try std.fmt.allocPrint(gpa, "{s}/transcript.jsonl", .{session_dir});
     defer gpa.free(jsonl_path);
     try atomicWrite(io, jsonl_path, jsonl_content);
@@ -828,36 +748,6 @@ test "v1.30: truncated final line is skipped, prior messages load" {
     // The valid user message loads; the truncated assistant line is skipped.
     try testing.expectEqual(@as(usize, 1), loaded.transcript.messages.items.len);
     try testing.expectEqualStrings("ok", loaded.transcript.messages.items[0].content[0].text.text);
-}
-
-test "v1.30: legacy .json branch snapshot is read when .jsonl is absent" {
-    var threaded = test_h.threadedIo();
-    defer threaded.deinit();
-    const io = threaded.io();
-    const gpa = testing.allocator;
-
-    const base = "/tmp/franky_br_legacy";
-    _ = std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    defer _ = std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    try std.Io.Dir.cwd().createDirPath(io, base);
-
-    const snap_dir = try std.fmt.allocPrint(gpa, "{s}/transcripts", .{base});
-    defer gpa.free(snap_dir);
-    try std.Io.Dir.cwd().createDirPath(io, snap_dir);
-
-    // Write a legacy single-JSON branch snapshot.
-    const legacy_json =
-        "{\"version\":3,\"branch\":\"old\",\"messages\":[" ++
-        "{\"role\":\"user\",\"timestamp\":500,\"content\":[{\"type\":\"text\",\"text\":\"old branch\"}]}" ++
-        "]}";
-    const legacy_path = try std.fmt.allocPrint(gpa, "{s}/transcripts/old.json", .{base});
-    defer gpa.free(legacy_path);
-    try atomicWrite(io, legacy_path, legacy_json);
-
-    var loaded = try readBranchTranscript(gpa, io, base, "old");
-    defer loaded.deinit();
-    try testing.expectEqual(@as(usize, 1), loaded.messages.items.len);
-    try testing.expectEqualStrings("old branch", loaded.messages.items[0].content[0].text.text);
 }
 
 test "v1.32: cost-state line is appended and round-trips" {
@@ -959,13 +849,13 @@ test "v1.32: cost-state line is appended and round-trips" {
     try testing.expect(rcs.started);
 }
 
-test "v1.33: Claude-Code-compatible transcript v5 format" {
+test "single-transcript format keeps Claude Code-compatible message records" {
     var threaded = test_h.threadedIo();
     defer threaded.deinit();
     const io = threaded.io();
     const gpa = testing.allocator;
 
-    const base = "/tmp/franky_v5_compat";
+    const base = "/tmp/franky_single_transcript_compat";
     std.Io.Dir.cwd().deleteTree(io, base) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
 
@@ -1012,7 +902,7 @@ test "v1.33: Claude-Code-compatible transcript v5 format" {
         .id = "01M7T3QT",
         .created_at_ms = 1795098929987,
         .updated_at_ms = 1795098932999,
-        .title = "v5test",
+        .title = "format test",
         .provider = "openrouter",
         .model = "openrouter/auto",
         .api = "openai-chat",
@@ -1021,15 +911,16 @@ test "v1.33: Claude-Code-compatible transcript v5 format" {
     var cost_state: ai.types.CostState = .{ .start_time_ms = 1795098929987, .started = true };
     try save(gpa, io, base, header, &transcript, &cost_state);
 
-    // Raw format checks — verify the v5 on-disk SHAPE (not values, which the
+    // Raw format checks — verify the on-disk SHAPE (not values, which the
     // round-trip below covers). Only check what the round-trip CAN'T:
     // record type, message wrapper, ISO timestamp, block/field names, version.
     const t_path = try std.fmt.allocPrint(gpa, "{s}/01M7T3QT/transcript.jsonl", .{base});
     defer gpa.free(t_path);
     const t_bytes = try readWholeFile(gpa, io, t_path);
     defer gpa.free(t_bytes);
+    var lines = std.mem.splitScalar(u8, t_bytes, '\n');
+    try testing.expectEqualStrings("{\"type\":\"meta\",\"version\":6}", lines.next().?);
     inline for ([_][]const u8{
-        "{\"type\":\"meta\",\"version\":5",
         "{\"type\":\"user\"",
         "{\"type\":\"assistant\"",
         "\"message\":{\"role\":",
@@ -1073,55 +964,30 @@ test "v1.33: Claude-Code-compatible transcript v5 format" {
     try testing.expectEqualStrings("file contents", m2.content[0].text.text);
 }
 
-test "v1.33: legacy v4 transcript still readable" {
+test "JSONL rejects unsupported versions and missing format markers" {
     var threaded = test_h.threadedIo();
     defer threaded.deinit();
     const io = threaded.io();
-    const gpa = testing.allocator;
+    const allocator = testing.allocator;
+    const base = "/tmp/franky_transcript_version";
+    const path = base ++ "/transcript.jsonl";
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(io, base) catch {};
+    defer cwd.deleteTree(io, base) catch {};
+    try cwd.createDirPath(io, base);
 
-    const base = "/tmp/franky_v4_legacy";
-    std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    try std.Io.Dir.cwd().createDirPath(io, base);
+    const old_jsonl = "{\"type\":\"meta\",\"version\":5,\"branch\":\"main\"}\n";
+    try atomicWrite(io, path, old_jsonl);
+    try testing.expectError(error.UnsupportedTranscriptVersion, readTranscript(allocator, io, base));
+    const old_bytes = try readWholeFile(allocator, io, path);
+    defer allocator.free(old_bytes);
+    try testing.expectEqualStrings(old_jsonl, old_bytes);
 
-    const session_dir = try std.fmt.allocPrint(gpa, "{s}/01LEGACY", .{base});
-    defer gpa.free(session_dir);
-    try std.Io.Dir.cwd().createDirPath(io, session_dir);
+    try atomicWrite(io, path, "{\"type\":\"meta\",\"version\":4294967296}\n");
+    try testing.expectError(error.UnsupportedTranscriptVersion, readTranscript(allocator, io, base));
 
-    // Write a v4-format transcript (no type field, top-level role,
-    // epoch-ms timestamp, toolCall/arguments block).
-    const v4_jsonl =
-        "{\"type\":\"meta\",\"version\":4,\"branch\":\"main\"}\n" ++
-        "{\"role\":\"user\",\"timestamp\":1000,\"content\":[{\"type\":\"text\",\"text\":\"old\"}]}\n" ++
-        "{\"role\":\"assistant\",\"timestamp\":2000,\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"read\",\"arguments\":{\"path\":\"/x\"}}]}\n" ++
-        "{\"role\":\"toolResult\",\"timestamp\":3000,\"toolCallId\":\"c1\",\"content\":[{\"type\":\"text\",\"text\":\"result\"}]}\n";
-    const t_path = try std.fmt.allocPrint(gpa, "{s}/transcript.jsonl", .{session_dir});
-    defer gpa.free(t_path);
-    try atomicWrite(io, t_path, v4_jsonl);
-
-    // Write a minimal session.json so load() can read the header.
-    const s_path = try std.fmt.allocPrint(gpa, "{s}/session.json", .{session_dir});
-    defer gpa.free(s_path);
-    try atomicWrite(io, s_path, "{\"version\":3,\"id\":\"01LEGACY\",\"createdAtMs\":0,\"updatedAtMs\":0,\"title\":\"\",\"provider\":\"\",\"model\":\"\",\"api\":\"\",\"thinkingLevel\":\"off\",\"activeBranch\":\"main\",\"systemPromptHash\":\"\"}\n");
-
-    var loaded = try load(gpa, io, base, "01LEGACY");
-    defer loaded.deinit(gpa);
-    try testing.expectEqual(@as(usize, 3), loaded.transcript.messages.items.len);
-
-    // v4 shapes: epoch-ms timestamp, toolCall block, stopReason:toolUse, role:toolResult.
-    try testing.expectEqual(@as(i64, 1000), loaded.transcript.messages.items[0].timestamp);
-    try testing.expectEqualStrings("old", loaded.transcript.messages.items[0].content[0].text.text);
-
-    const m1 = loaded.transcript.messages.items[1];
-    try testing.expectEqual(ai.types.Role.assistant, m1.role);
-    try testing.expectEqual(ai.types.StopReason.tool_use, m1.stop_reason.?);
-    try testing.expectEqualStrings("read", m1.content[0].tool_call.name);
-    try testing.expectEqualStrings("c1", m1.content[0].tool_call.id);
-
-    const m2 = loaded.transcript.messages.items[2];
-    try testing.expectEqual(ai.types.Role.tool_result, m2.role);
-    try testing.expectEqualStrings("c1", m2.tool_call_id.?);
-    try testing.expectEqualStrings("result", m2.content[0].text.text);
+    try atomicWrite(io, path, "{\"type\":\"user\"}\n{\"type\":\"meta\",\"version\":6}\n");
+    try testing.expectError(error.InvalidTranscriptMetadata, readTranscript(allocator, io, base));
 }
 
 fn incrementalTestHeader() SessionHeader {
@@ -1361,7 +1227,7 @@ test "incremental failed append invalidates cursor before retry" {
     try testing.expectEqualStrings("after failure", loaded.transcript.messages.items[1].content[0].text.text);
 }
 
-test "incremental identity and branch changes rewrite and own their keys" {
+test "incremental identity changes rewrite" {
     var threaded = test_h.threadedIo();
     defer threaded.deinit();
     const io = threaded.io();
@@ -1379,19 +1245,12 @@ test "incremental identity and branch changes rewrite and own their keys" {
     var writer = IncrementalSave.init(allocator, io);
     defer writer.deinit();
     var header = incrementalTestHeader();
-    var branch = [_]u8{ 'm', 'a', 'i', 'n' };
-    header.active_branch = &branch;
-    try writer.save(base, header, &transcript, null, .messages);
-    // Mutating the borrowed key after save must not mutate the writer's key.
-    @memcpy(&branch, "work");
     try writer.save(base, header, &transcript, null, .messages);
     const path = base ++ "/incremental/transcript.jsonl";
     const bytes = try readWholeFile(allocator, io, path);
     defer allocator.free(bytes);
-    try testing.expect(std.mem.indexOf(u8, bytes, "\"branch\":\"work\"") != null);
     var loaded = try load(allocator, io, base, header.id);
     defer loaded.deinit(allocator);
-    try testing.expectEqualStrings("work", loaded.header.active_branch);
     try testing.expectEqual(@as(usize, 1), loaded.transcript.messages.items.len);
 
     // Preexisting sessions must be rewritten, not appended, on either an
@@ -1423,35 +1282,6 @@ test "incremental identity and branch changes rewrite and own their keys" {
     defer other.deinit(allocator);
     try testing.expectEqual(@as(usize, 1), other.transcript.messages.items.len);
     try testing.expectEqualStrings("one", other.transcript.messages.items[0].content[0].text.text);
-}
-
-test "incremental first save migrates a legacy transcript" {
-    var threaded = test_h.threadedIo();
-    defer threaded.deinit();
-    const io = threaded.io();
-    const allocator = testing.allocator;
-    const base = "/tmp/franky_incremental_legacy";
-    const dir = base ++ "/incremental";
-    const legacy_path = dir ++ "/transcript.json";
-    const cwd = std.Io.Dir.cwd();
-    cwd.deleteTree(io, base) catch {};
-    defer cwd.deleteTree(io, base) catch {};
-    try cwd.createDirPath(io, dir);
-    try atomicWrite(io, legacy_path, "{\"version\":3,\"messages\":[{\"role\":\"user\",\"timestamp\":1000,\"content\":[{\"type\":\"text\",\"text\":\"legacy\"}]}]}");
-    var transcript = try readTranscript(allocator, io, dir);
-    defer transcript.deinit();
-    var writer = IncrementalSave.init(allocator, io);
-    defer writer.deinit();
-    const header = incrementalTestHeader();
-    try writer.save(base, header, &transcript, null, .messages);
-    try testing.expectError(error.FileNotFound, cwd.openFile(io, legacy_path, .{}));
-    try incrementalTestAppend(&transcript, "new");
-    try writer.save(base, header, &transcript, null, .messages);
-    var loaded = try load(allocator, io, base, header.id);
-    defer loaded.deinit(allocator);
-    try testing.expectEqual(@as(usize, 2), loaded.transcript.messages.items.len);
-    try testing.expectEqualStrings("legacy", loaded.transcript.messages.items[0].content[0].text.text);
-    try testing.expectEqualStrings("new", loaded.transcript.messages.items[1].content[0].text.text);
 }
 
 test "full and incremental saves keep tool inputs on one JSONL line" {

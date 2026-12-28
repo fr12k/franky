@@ -164,7 +164,7 @@ rpc	JSON-RPC over stdio for programmatic clients
 proxy	HTTP/SSE listener on 127.0.0.1:8787/ with built-in web UI
 Infrastructure Highlights
 
-    session.zig: ULID-based session IDs, atomic writes (tempfile + rename), object store for blobs ≥32 KiB, branching (fork/checkout)
+    session/: ULID-based session IDs, atomic writes (tempfile + rename), object store for blobs ≥32 KiB, single-transcript sessions
     role.zig: Capability tiers — read (inspect only), plan (workspace writes, no shell), code (adds bash), full (all tools, no restrictions)
     permissions.zig: Tool-level permission overlay with --allow-tools, --deny-tools, --ask-tools, --remember-permissions. Bash fingerprinted by first non-path token
     path_safety.zig: Workspace path canonicalization, escape detection, path safety for ../ traversal
@@ -180,8 +180,7 @@ Session Persistence
   sessions/<ulid>/
     session.json       # header: id, timestamps, model, provider
     transcript.jsonl    # full conversation history
-    tree.json          # branch graph
-    object_store/      # content-addressed blobs ≥32 KiB
+    objects/           # content-addressed blobs ≥32 KiB
   permissions.json     # persisted allow/deny decisions
   models.json          # §H.3 model catalog (hand-curated + live-polled)
   settings.json        # runtime limits

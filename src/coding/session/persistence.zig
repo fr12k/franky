@@ -1,42 +1,11 @@
 //! Session persistence — §H of the spec.
 //!
-//! Implemented subset:
-//!   - ULID session ids.
-//!   - `session.json` + `transcript.jsonl` round-trip (JSON Lines —
-//!     one JSON object per line, Claude-Code-style append-only log).
-//!   - Atomic writes (tempfile + rename).
-//!   - Schema version field with forward migrations.
-//!   - **v1.5.0**: content-addressed blob extraction — any content
-//!     block whose canonical JSON is ≥ `object_store.inline_threshold_bytes`
-//!     (32 KiB) is spilled into `<session_dir>/objects/<first2>/<rest62>`
-//!     and replaced in `transcript.jsonl` with a `{"type":"ref",
-//!     "hash":"sha256:<hex>"}` pointer per §H.4.
-//!   - **v1.7.0**: per-branch transcript snapshots at
-//!     `<session_dir>/transcripts/<branch>.jsonl`. `transcript.jsonl`
-//!     stays the "active branch" view for quick-read compatibility;
-//!     the snapshot directory lets `--checkout <branch>` resume a
-//!     different branch's history.
-//!   - **v1.30.0**: transcript on-disk format switched from a single
-//!     JSON object (`{"version":…,"messages":[…]}`) to JSON Lines.
-//!     The first line is a header `{"type":"meta","version":5,
-//!     "branch":"<name>"}`; each subsequent line is one message.
-//!     `readTranscript`/`readBranchTranscript` transparently read
-//!     legacy `.json` files (v ≤ 3) so existing sessions resume
-//!     without a migration step.
-//!   - **v1.33.0**: transcript record shape changed to match Claude
-//!     Code's format for downstream-tooling compatibility. Each
-//!     message line is now `{"type":"user"|"assistant","sessionId":…,
-//!     "timestamp":"<ISO-8601>","message":{"role":…,"model":…,
-//!     "content":[…],"stop_reason":…,"usage":{…}}}`. Tool-call
-//!     blocks use `"type":"tool_use"` with `"input"`; tool results
-//!     are `"user"` records whose content is a `"tool_result"`
-//!     block with `"tool_use_id"`. Usage keys are snake_case
-//!     (`input_tokens`, `output_tokens`, `cache_read_input_tokens`,
-//!     `cache_creation_input_tokens`); `input_tokens` is the
-//!     uncached portion (total minus cache_read + cache_write).
-//!     Legacy v4 lines (no `type`, top-level `role`, `toolCall`/
-//!     `arguments`, epoch-ms `timestamp`) are still read transparently.
-//!     Schema version bumped to 5.
+//! Each session has one `session.json` header and one `transcript.jsonl`.
+//! The first transcript line is `{"type":"meta","version":6}`, followed
+//! by Claude Code-compatible message records and optional cost-state records.
+//! Transcript rewrites are atomic; normal saves can append to a saved prefix.
+//! Large content blocks are stored under `objects/` and referenced from the
+//! transcript by their content hashes.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -51,21 +20,8 @@ const json_meta = @import("../../ai/json_meta.zig");
 const json_meta_mod = json_meta; // unshadowed alias for use inside structs that declare their own `json_meta`
 
 pub const current_session_version: u32 = 3;
-/// v1.30.0 — transcript schema bumped to 4 for the JSON Lines
-/// on-disk format. Legacy `.json` transcripts at version ≤ 3 are
-/// still readable (`readTranscript` detects the old shape).
-/// v1.33.0 — schema bumped to 5 for Claude-Code-compatible record
-/// shape: each message line gains `"type":"user"|"assistant"`,
-/// a `"message":{role,model,content,usage,stop_reason}` wrapper,
-/// `sessionId`, ISO-8601 `timestamp`, `tool_use`/`tool_result`/
-/// `input`/`tool_use_id` block names, and Claude `usage` keys
-/// (`input_tokens` etc.). Legacy v4 lines (no `type`, top-level
-/// `role`, `toolCall`/`arguments`, epoch-ms timestamp) are still
-/// read transparently.
-pub const current_transcript_version: u32 = 5;
-/// Highest version accepted when reading a *legacy* single-JSON
-/// transcript (the pre-v1.30.0 `{"version":…,"messages":[…]}` shape).
-pub const legacy_transcript_version: u32 = 3;
+/// Single-transcript schema, stored in the first JSONL record.
+pub const current_transcript_version: u32 = 6;
 
 /// 26-char Crockford base32 identifier, prefix sortable by creation time.
 pub const Ulid = struct {
@@ -109,7 +65,6 @@ pub const SessionHeader = struct {
     model: []const u8,
     api: []const u8,
     thinking_level: []const u8,
-    active_branch: []const u8 = "main",
     system_prompt_hash: []const u8 = "",
 
     // ─── JSON (de)serialization via std.json hooks ───────────────
@@ -127,7 +82,6 @@ pub const SessionHeader = struct {
         .created_at_ms = .{ .rename = "createdAtMs" },
         .updated_at_ms = .{ .rename = "updatedAtMs" },
         .thinking_level = .{ .rename = "thinkingLevel" },
-        .active_branch = .{ .rename = "activeBranch" },
         .system_prompt_hash = .{ .rename = "systemPromptHash" },
     };
 
@@ -159,7 +113,6 @@ pub const SessionHeader = struct {
             .model = try allocator.dupe(u8, strOpt(o, "model") orelse ""),
             .api = try allocator.dupe(u8, strOpt(o, "api") orelse ""),
             .thinking_level = try allocator.dupe(u8, strOpt(o, "thinkingLevel") orelse "off"),
-            .active_branch = try allocator.dupe(u8, strOpt(o, "activeBranch") orelse "main"),
             .system_prompt_hash = try allocator.dupe(u8, strOpt(o, "systemPromptHash") orelse ""),
         };
     }
@@ -227,26 +180,14 @@ pub fn freeSessionHeader(allocator: std.mem.Allocator, h: SessionHeader) void {
     }
 }
 
-/// Render a transcript as JSON Lines into `out` — one JSON object
-/// per line. The first line is a header `{"type":"meta","version":4,
-/// "branch":"<name>"}`; each subsequent line is one message object
-/// (identical shape to the per-message JSON the legacy array emitted).
-/// Oversize content blocks are spilled to `<session_dir>/objects/…`
-/// and replaced with `{"type":"ref","hash":"sha256:<hex>"}` per §H.4.
-///
-/// v1.30.0 — replaces the pre-v1.30 `renderTranscriptJson` which
-/// produced a single `{"version":…,"messages":[…]}` JSON object.
-/// Shared body between `writeTranscript` (top-level `transcript.jsonl`)
-/// and `writeBranchTranscript` (per-branch snapshot at
-/// `transcripts/<branch>.jsonl`). Both wrappers handle only the
-/// path-construction + file IO around this renderer.
+/// Render the format marker, messages, and optional cost state as JSON Lines.
+/// Oversize content blocks are stored in `objects/` and replaced with refs.
 fn renderTranscriptJsonl(
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     io: std.Io,
     session_dir: []const u8,
     transcript: *const agent_mod.loop.Transcript,
-    branch: []const u8,
     cost_state: ?*const ai.types.CostState,
     session_id: ?[]const u8,
 ) !?CostFingerprint {
@@ -262,10 +203,7 @@ fn renderTranscriptJsonl(
     const ver = try std.fmt.allocPrint(allocator, "{d}", .{current_transcript_version});
     defer allocator.free(ver);
     try out.appendSlice(allocator, ver);
-    try out.appendSlice(allocator, ",\"branch\":");
-    try ai.utils.appendJsonStr(out, allocator, branch);
-    try out.appendSlice(allocator, "}");
-    try out.append(allocator, '\n');
+    try out.appendSlice(allocator, "}\n");
 
     // One message per line — v1.33.0 Claude-Code-compatible shape.
     for (transcript.messages.items) |m| {
@@ -277,7 +215,8 @@ fn renderTranscriptJsonl(
     // the complete session totals at write time. Omitted when no
     // `cost_state` accumulator was provided (pre-v1.32 callers, or
     // --no-session tooling that re-renders without a live session).
-    if (cost_state) |cs| {
+    const saved_cost = if (transcript.cost_state != null) &transcript.cost_state.? else null;
+    if (cost_state orelse saved_cost) |cs| {
         const fingerprint = try renderCostStateLine(out, allocator, cs, session_id, transcript);
         try out.append(allocator, '\n');
         return fingerprint;
@@ -290,56 +229,47 @@ fn renderTranscriptJsonl(
 /// JSON is ≥ `object_store.inline_threshold_bytes` are spilled to
 /// `<session_dir>/objects/<first2>/<rest62>` and replaced in the
 /// transcript with a `{"type":"ref","hash":"sha256:<hex>"}` pointer
-/// per §H.4.
-///
-/// v1.30.0 — the on-disk extension changed from `.json` to `.jsonl`.
-/// `readTranscript` transparently reads the legacy `.json` file when
-/// the `.jsonl` file is absent, so existing sessions resume cleanly.
+/// per §H.4. Replaces the file atomically.
 pub fn writeTranscript(
     allocator: std.mem.Allocator,
     io: std.Io,
     session_dir: []const u8,
     transcript: *const agent_mod.loop.Transcript,
-    branch: []const u8,
     cost_state: ?*const ai.types.CostState,
     session_id: ?[]const u8,
 ) !void {
-    _ = try rewriteTranscript(allocator, io, session_dir, transcript, branch, cost_state, session_id);
+    const path = try std.fs.path.join(allocator, &.{ session_dir, "transcript.jsonl" });
+    defer allocator.free(path);
+    _ = try rewriteTranscript(allocator, io, session_dir, path, transcript, cost_state, session_id);
 }
 
 fn rewriteTranscript(
     allocator: std.mem.Allocator,
     io: std.Io,
     session_dir: []const u8,
+    path: []const u8,
     transcript: *const agent_mod.loop.Transcript,
-    branch: []const u8,
     cost_state: ?*const ai.types.CostState,
     session_id: ?[]const u8,
-) !?CostFingerprint {
+) !struct { file_length: u64, cost_fingerprint: ?CostFingerprint } {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
-    const fingerprint = try renderTranscriptJsonl(&buf, allocator, io, session_dir, transcript, branch, cost_state, session_id);
-
-    const path = try std.fs.path.join(allocator, &.{ session_dir, "transcript.jsonl" });
-    defer allocator.free(path);
+    const fingerprint = try renderTranscriptJsonl(&buf, allocator, io, session_dir, transcript, cost_state, session_id);
+    const length: u64 = @intCast(buf.items.len);
     try atomicWrite(io, path, buf.items);
-
-    // Best-effort cleanup of a pre-v1.30 `transcript.json` so we don't
-    // leave a stale duplicate on disk.
-    deleteLegacyFile(io, session_dir, "transcript.json");
-    return fingerprint;
+    return .{ .file_length = length, .cost_fingerprint = fingerprint };
 }
 
 const CostFingerprint = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 
-/// Incremental writer for one active session and branch at a time.
+/// Incremental writer for one session at a time.
 ///
 /// The caller must serialize all writes to the session directory (including
 /// other `save`/`writeTranscript` calls). Length checks detect missing or
 /// resized files, but not same-length external edits or concurrent writers.
-/// Call `invalidate` after any non-prefix mutation of the transcript. A new
-/// writer always rewrites the file, healing a torn tail and migrating legacy
-/// transcripts. Header and transcript are individually atomic on rewrites,
+/// Call `invalidate` before saving any non-prefix mutation (e.g. compaction).
+/// A new or invalidated writer always rewrites the file, healing a torn tail.
+/// Header and transcript are individually atomic on rewrites,
 /// not a single atomic transaction across both files. Sync is best-effort,
 /// matching `atomicWrite`. A null cost state writes no cost record and does
 /// not remove any earlier cost record on append; the reader uses the last one.
@@ -361,7 +291,6 @@ pub const IncrementalSave = struct {
     const State = struct {
         parent_dir: []u8,
         session_id: []u8,
-        branch: []u8,
         message_count: usize,
         file_length: u64,
         turns_since_checkpoint: u8 = 0,
@@ -376,11 +305,12 @@ pub const IncrementalSave = struct {
         self.invalidate();
     }
 
+    /// Forget the append cursor without changing disk. The next save rewrites
+    /// the whole transcript. Failed saves invalidate the cursor automatically.
     pub fn invalidate(self: *IncrementalSave) void {
         if (self.state) |state| {
             self.allocator.free(state.parent_dir);
             self.allocator.free(state.session_id);
-            self.allocator.free(state.branch);
         }
         self.state = null;
     }
@@ -406,7 +336,6 @@ pub const IncrementalSave = struct {
         if (self.state) |state| {
             if (std.mem.eql(u8, state.parent_dir, parent_dir) and
                 std.mem.eql(u8, state.session_id, header.id) and
-                std.mem.eql(u8, state.branch, header.active_branch) and
                 transcript.messages.items.len >= state.message_count)
             {
                 // std.Io has no append mode. Positional writes are safe here
@@ -465,8 +394,6 @@ pub const IncrementalSave = struct {
         errdefer allocator.free(owned_parent);
         const owned_id = try allocator.dupe(u8, header.id);
         errdefer allocator.free(owned_id);
-        const owned_branch = try allocator.dupe(u8, header.active_branch);
-        errdefer allocator.free(owned_branch);
 
         const cwd = std.Io.Dir.cwd();
         cwd.createDirPath(io, session_dir) catch |err| switch (err) {
@@ -481,19 +408,16 @@ pub const IncrementalSave = struct {
         };
         const rewrite_cost = if (existed or transcript.cost_state != null or reason == .checkpoint) cost_state else null;
         try writeSessionHeader(allocator, io, session_dir, header);
-        const cost_fingerprint = try rewriteTranscript(allocator, io, session_dir, transcript, header.active_branch, rewrite_cost, header.id);
-        const file = try cwd.openFile(io, path, .{});
-        defer file.close(io);
-        const length = try file.length(io);
+        // The rename is the commit point: nothing fallible follows it.
+        const rewritten = try rewriteTranscript(allocator, io, session_dir, path, transcript, rewrite_cost, header.id);
         self.invalidate();
         self.state = .{
             .parent_dir = owned_parent,
             .session_id = owned_id,
-            .branch = owned_branch,
             .message_count = transcript.messages.items.len,
-            .file_length = length,
-            .turns_since_checkpoint = @intFromBool(reason == .turn_complete and cost_fingerprint == null),
-            .cost_fingerprint = cost_fingerprint,
+            .file_length = rewritten.file_length,
+            .turns_since_checkpoint = @intFromBool(reason == .turn_complete and rewritten.cost_fingerprint == null),
+            .cost_fingerprint = rewritten.cost_fingerprint,
         };
     }
 };
@@ -501,12 +425,7 @@ pub const IncrementalSave = struct {
 /// Load `transcript.jsonl` into an owned `Transcript`. Caller deinits it.
 /// Content blocks stored as `{"type":"ref","hash":"sha256:<hex>"}` are
 /// resolved from `<session_dir>/objects/…` transparently.
-///
-/// v1.30.0 — reads the new JSON Lines format. When `transcript.jsonl`
-/// is absent, falls back to the pre-v1.30 `transcript.json` (single
-/// JSON object with a `messages` array) so existing sessions resume
-/// without a migration step. Returns `error.FileNotFound` only when
-/// *neither* file exists.
+/// Requires the current format marker; older transcripts are not migrated.
 pub fn readTranscript(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -514,129 +433,14 @@ pub fn readTranscript(
 ) !agent_mod.loop.Transcript {
     const store_dir = try std.fs.path.join(allocator, &.{ session_dir, "objects" });
     defer allocator.free(store_dir);
-    return try readTranscriptWithFallback(allocator, io, session_dir, "transcript", store_dir);
-}
-
-/// v1.7.0 — write a branch-scoped snapshot at
-/// `<session_dir>/transcripts/<branch>.jsonl`. Same serialization
-/// rules as `writeTranscript`: oversize blocks still externalize
-/// into the shared `objects/` store (`--checkout` round-trips them
-/// transparently via `readBranchTranscript`).
-///
-/// v1.30.0 — the on-disk extension changed from `.json` to `.jsonl`.
-/// `readBranchTranscript` transparently reads the legacy `.json`
-/// snapshot when the `.jsonl` file is absent.
-pub fn writeBranchTranscript(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    session_dir: []const u8,
-    transcript: *const agent_mod.loop.Transcript,
-    branch: []const u8,
-) !void {
-    const snap_dir = try std.fs.path.join(allocator, &.{ session_dir, "transcripts" });
-    defer allocator.free(snap_dir);
-    std.Io.Dir.cwd().createDirPath(io, snap_dir) catch |e| switch (e) {
-        error.PathAlreadyExists => {},
-        else => return e,
-    };
-
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(allocator);
-    _ = try renderTranscriptJsonl(&buf, allocator, io, session_dir, transcript, branch, null, null);
-
-    const file_name = try std.fmt.allocPrint(allocator, "{s}.jsonl", .{branch});
-    defer allocator.free(file_name);
-    const path = try std.fs.path.join(allocator, &.{ snap_dir, file_name });
+    const path = try std.fs.path.join(allocator, &.{ session_dir, "transcript.jsonl" });
     defer allocator.free(path);
-    try atomicWrite(io, path, buf.items);
-
-    // Best-effort cleanup of a pre-v1.30 `<branch>.json` snapshot.
-    const legacy_name = try std.fmt.allocPrint(allocator, "{s}.json", .{branch});
-    defer allocator.free(legacy_name);
-    deleteLegacyFile(io, snap_dir, legacy_name);
-}
-
-/// v1.7.0 — load a branch-scoped snapshot. Returns
-/// `error.FileNotFound` when the snapshot doesn't exist (caller
-/// decides whether to surface it or fall back to `transcript.jsonl`).
-///
-/// v1.30.0 — reads the new JSON Lines `<branch>.jsonl` file; falls
-/// back to the legacy `<branch>.json` snapshot when the `.jsonl` is
-/// absent.
-pub fn readBranchTranscript(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    session_dir: []const u8,
-    branch: []const u8,
-) !agent_mod.loop.Transcript {
-    const store_dir = try std.fs.path.join(allocator, &.{ session_dir, "objects" });
-    defer allocator.free(store_dir);
-
-    const snap_dir = try std.fs.path.join(allocator, &.{ session_dir, "transcripts" });
-    defer allocator.free(snap_dir);
-    return try readTranscriptWithFallback(allocator, io, snap_dir, branch, store_dir);
-}
-
-// ─── v1.30.0 transcript parsers ───────────────────────────────────
-
-/// Safely extract a `version` integer from a JSON object map.
-/// Returns 0 when the field is absent or not a non-negative integer.
-/// Guards against a union-tag panic on non-integer values.
-fn parseVersionField(o: std.json.ObjectMap) u32 {
-    if (o.get("version")) |v| if (v == .integer and v.integer >= 0) return @intCast(v.integer);
-    return 0;
-}
-
-/// Read a transcript from `dir`, preferring `<stem>.jsonl` and
-/// falling back to the pre-v1.30 `<stem>.json` when the `.jsonl`
-/// is absent. `store_dir` is the shared `objects/` path for `ref`
-/// resolution. Returns `error.FileNotFound` only when neither file
-/// exists.
-fn readTranscriptWithFallback(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    dir: []const u8,
-    stem: []const u8,
-    store_dir: []const u8,
-) !agent_mod.loop.Transcript {
-    const jsonl_name = try std.fmt.allocPrint(allocator, "{s}.jsonl", .{stem});
-    defer allocator.free(jsonl_name);
-    const jsonl_path = try std.fs.path.join(allocator, &.{ dir, jsonl_name });
-    defer allocator.free(jsonl_path);
-    if (readWholeFile(allocator, io, jsonl_path)) |bytes| {
-        defer allocator.free(bytes);
-        return try parseTranscriptJsonl(allocator, io, store_dir, bytes);
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    }
-
-    const legacy_name = try std.fmt.allocPrint(allocator, "{s}.json", .{stem});
-    defer allocator.free(legacy_name);
-    const legacy_path = try std.fs.path.join(allocator, &.{ dir, legacy_name });
-    defer allocator.free(legacy_path);
-    const bytes = try readWholeFile(allocator, io, legacy_path);
+    const bytes = try readWholeFile(allocator, io, path);
     defer allocator.free(bytes);
-    return try parseTranscriptLegacyJson(allocator, io, store_dir, bytes);
+    return parseTranscriptJsonl(allocator, io, store_dir, bytes);
 }
 
-/// Best-effort delete of a legacy file at `dir/<name>`. Suppresses
-/// `FileNotFound` (the common case — no pre-v1.30 file exists); logs
-/// any other error as a warning.
-fn deleteLegacyFile(io: std.Io, dir: []const u8, name: []const u8) void {
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir, name }) catch return;
-    std.Io.Dir.cwd().deleteFile(io, path) catch |e| switch (e) {
-        error.FileNotFound => {},
-        else => ai.log.log(.warn, "session", "legacy_delete_failed", "path={s} error={s}", .{ path, @errorName(e) }),
-    };
-}
-
-/// Parse a JSON Lines transcript (v4) — the first line is a header
-/// `{"type":"meta","version":4,"branch":…}`; each subsequent line is
-/// one message. `store_dir` is the `<session_dir>/objects` path used
-/// to resolve `ref` content blocks. Caller owns the returned
-/// `Transcript`.
+/// Validate the first-line format marker, then read message and cost records.
 fn parseTranscriptJsonl(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -646,8 +450,10 @@ fn parseTranscriptJsonl(
     var transcript = agent_mod.loop.Transcript.init(allocator);
     errdefer transcript.deinit();
 
-    var first_line = true;
     var it = std.mem.splitScalar(u8, bytes, '\n');
+    const first_line = it.next() orelse return error.InvalidTranscriptMetadata;
+    try validateTranscriptMetadata(allocator, first_line);
+
     while (it.next()) |line| {
         // Skip a trailing empty line (file ends with '\n').
         if (line.len == 0) continue;
@@ -657,49 +463,24 @@ fn parseTranscriptJsonl(
         // final line (process killed mid-append) is the most common
         // cause; the prior complete lines are still valuable. We lose
         // at most the in-flight message.
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
-            ai.log.log(.warn, "session", "jsonl_skip_line", "len={d}", .{line.len});
-            continue;
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                ai.log.log(.warn, "session", "jsonl_skip_line", "len={d}", .{line.len});
+                continue;
+            },
         };
         defer parsed.deinit();
         if (parsed.value != .object) continue;
         const obj = parsed.value.object;
 
-        // v1.32.0 — typed non-message lines. The meta header carries
-        // `type:"meta"`; the cost-state aggregate carries
-        // `type:"cost-state"`. v1.33.0 — message lines now ALSO carry a
-        // `type` field (`"user"` or `"assistant"`), so we only skip
-        // lines whose `type` is a recognized bookkeeping kind.
-        // Unknown `type` values are also skipped (forward-compat) rather
-        // than mis-parsed as empty user messages — UNLESS the type is
-        // `"user"` or `"assistant"`, which are the v5 message record
-        // types.
-        const type_str = strOpt(obj, "type") orelse "";
-        if (type_str.len > 0) {
-            // Validate the schema version whenever we see a meta line,
-            // regardless of position — a hand-edited file could place
-            // a cost-state line before the meta header.
-            if (std.mem.eql(u8, type_str, "meta")) {
-                if (parseVersionField(obj) > current_transcript_version) return error.UnsupportedTranscriptVersion;
-            }
-            // v1.32.0 — restore the CostState accumulator from the
-            // last cost-state line so resumed sessions keep their
-            // cumulative durations / line counts / start time.
-            if (std.mem.eql(u8, type_str, "cost-state")) {
-                transcript.cost_state = parseCostState(allocator, obj);
-            }
-            first_line = false;
-            // v1.33.0 — `user`/`assistant` are message record types,
-            // not bookkeeping. Fall through to the message parser.
-            if (std.mem.eql(u8, type_str, "user") or std.mem.eql(u8, type_str, "assistant")) {
-                // handled below
-            } else {
-                // All other typed lines (meta, cost-state, …) are
-                // bookkeeping — they are not conversation messages.
-                continue;
-            }
+        const type_str = strOpt(obj, "type") orelse continue;
+        if (std.mem.eql(u8, type_str, "cost-state")) {
+            // The latest snapshot is authoritative on resume.
+            transcript.cost_state = parseCostState(allocator, obj);
+            continue;
         }
-        first_line = false;
+        if (!std.mem.eql(u8, type_str, "user") and !std.mem.eql(u8, type_str, "assistant")) continue;
 
         const msg = try parseMessage(allocator, io, store_dir, obj);
         try transcript.append(msg);
@@ -707,33 +488,18 @@ fn parseTranscriptJsonl(
     return transcript;
 }
 
-/// Parse a pre-v1.30 legacy transcript — a single JSON object
-/// `{"version":…,"messages":[…]}`. `store_dir` resolves `ref`
-/// content blocks. Caller owns the returned `Transcript`.
-fn parseTranscriptLegacyJson(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    store_dir: []const u8,
-    bytes: []const u8,
-) !agent_mod.loop.Transcript {
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+fn validateTranscriptMetadata(allocator: std.mem.Allocator, line: []const u8) !void {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidTranscriptMetadata,
+    };
     defer parsed.deinit();
-
-    const root = parsed.value.object;
-    if (parseVersionField(root) > legacy_transcript_version) return error.UnsupportedTranscriptVersion;
-
-    var transcript = agent_mod.loop.Transcript.init(allocator);
-    errdefer transcript.deinit();
-
-    const messages_val = root.get("messages") orelse return transcript;
-    if (messages_val != .array) return transcript;
-
-    for (messages_val.array.items) |mv| {
-        if (mv != .object) continue;
-        const msg = try parseMessage(allocator, io, store_dir, mv.object);
-        try transcript.append(msg);
-    }
-    return transcript;
+    if (parsed.value != .object) return error.InvalidTranscriptMetadata;
+    const metadata = parsed.value.object;
+    if (!std.mem.eql(u8, strOpt(metadata, "type") orelse "", "meta")) return error.InvalidTranscriptMetadata;
+    const version = metadata.get("version") orelse return error.InvalidTranscriptMetadata;
+    if (version != .integer) return error.InvalidTranscriptMetadata;
+    if (version.integer != current_transcript_version) return error.UnsupportedTranscriptVersion;
 }
 
 /// v1.32.0 — parse a `cost-state` line back into a `CostState` so
@@ -1622,6 +1388,7 @@ pub fn atomicWrite(io: std.Io, path: []const u8, bytes: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     {
         var f = try cwd.createFile(io, tmp_path, .{});
+        errdefer cwd.deleteFile(io, tmp_path) catch {};
         defer f.close(io);
         try f.writeStreamingAll(io, bytes);
         f.sync(io) catch {}; // best-effort on platforms that don't support it

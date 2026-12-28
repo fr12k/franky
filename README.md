@@ -11,7 +11,7 @@ loop with parallel tool execution, built-in `read` / `write` / `edit` /
 `workspace` / `memory_save` / `memory_search` / `ccr_retrieve` tools (with regex, gitignore, atomic
 edits, and §R workspace path-safety), MCP client integration via
 `--mcp-configs` (connect to external MCP servers, expose tools as
-`mcp__<server>__<tool>`), session persistence + branching
+`mcp__<server>__<tool>`), single-transcript session persistence
 on disk, **three run modes** (`print` / `rpc` / `proxy`),
 a built-in web UI served by proxy mode, capability roles, a per-tool
 permission overlay, bearer-token auth (`--auth-token` /
@@ -133,7 +133,7 @@ and the `sbx secret set-custom` commands that go with each.
 | **Sandbox** | host process (auto-detected) | run in a container (see `SANDBOX.md` recipes) | n/a — recommendation, not enforced |
 | **Reasoning** | off | `--thinking minimal\|low\|medium\|high\|xhigh` | `--thinking off` |
 | **Session persistence** | on (writes to `~/.franky/sessions/<ulid>/`) | default | `--no-session` |
-| **Resume / branching** | new session per run | `--continue` (most recent) or `--resume <id>`; `--fork <name>` / `--checkout <name>` | n/a |
+| **Resume** | new session per run | `--resume <id>` explicitly resumes a session | n/a |
 | **Phase timeouts** | 10 s connect / 120 s upload / 30 s first-byte / 60 s event-gap (10 min first-byte when `--base-url` points at a loopback host) | `--connect-timeout-ms` / `--upload-timeout-ms` / `--first-byte-timeout-ms` / `--event-gap-timeout-ms` (or matching `FRANKY_*_TIMEOUT_MS` env vars) | set field to `0` to disable that phase's watchdog |
 | **Bearer-token auth** | API-key path | `--auth-token <token>` (or `ANTHROPIC_AUTH_TOKEN` / `CLAUDE_CODE_OAUTH_TOKEN` env vars). Mint long-lived tokens externally — e.g. `claude setup-token` — and paste the result in. | n/a |
 | **Logging** | warnings + errors → stderr | `--log-level info\|debug\|trace` or `FRANKY_LOG=…` or `FRANKY_DEBUG=1`; route to a file with `--log-file PATH` (or `FRANKY_LOG_FILE`); proxy mode auto-diverts above `warn` to `$FRANKY_HOME/logs/franky-<ts>.log` so the web UI stays usable | `--log-level error` |
@@ -516,9 +516,8 @@ Full list: `franky --help`. Highlights:
 | `--role NAME` | `read` / `plan` / `code` / `full` (default `plan`) |
 | `--prompts` / `--yes` / `--allow-tools` / `--deny-tools` / `--ask-tools` / `--remember-permissions` | Permission overlay (§5.11) |
 | `--connect-timeout-ms N` etc. | Per-phase HTTP watchdogs (§G.4) |
-| `--session ID` / `--resume ID` / `--continue` / `--no-session` | Session control |
+| `--session ID` / `--resume ID` / `--no-session` | Session control |
 | `--session-dir DIR` | Override `$FRANKY_HOME/sessions` (default `~/.franky/sessions`) |
-| `--fork NAME` / `--checkout NAME` | Branching (§5.1) |
 | `--export FORMAT` | Dump transcript (`markdown` / `json`) and exit |
 | `--tools LIST` | Comma-separated registry filter for this run |
 | `--skills PATH` / `--prompts-dir DIR` | Skill bundle / template lookup root |
@@ -597,14 +596,31 @@ Recipes for Docker, devcontainer, Lima, and the Slack-bot
 
 ### Sessions on disk
 
-Unless you pass `--no-session`, each run writes to
-`$FRANKY_HOME/sessions/<ulid>/session.json`,
-`.../transcript.jsonl`, `.../tree.json` (branch graph), and an
-`object_store/` directory for content-addressed blobs ≥32 KiB. Pass
-`--continue` (most recent) or `--resume <ulid>` on the next run to
-continue the conversation. `--fork <name>` and `--checkout <name>`
-operate on the branch tree. Writes are atomic (tempfile + rename) and
-versioned.
+In print and proxy modes, unless you pass `--no-session`, a session is stored under
+`$FRANKY_HOME/sessions/<id>/` (default `~/.franky/sessions/<id>/`).
+Each session ID has one conversation: `session.json` contains its header,
+and `transcript.jsonl` contains its transcript, with a format marker in
+the first-line `meta` record. Large content blocks may be stored under
+`objects/` and referenced from the transcript, so retain those files
+alongside it. To continue a saved session, specify its ID explicitly:
+
+```sh
+franky --resume "$SESSION_ID" "continue the conversation"
+```
+
+There are no session-branching or session-copy controls; Git branching is
+unaffected. Concurrent writes to the same session by multiple Franky
+processes are unsupported.
+
+Compaction replaces older messages with a summary; it does not save a
+recoverable branch checkpoint. If saving the compacted transcript fails,
+Franky logs the error and continues with the compacted transcript in
+memory. The last successful disk state remains intact, and the next normal
+save retries persistence of the current transcript. If the process exits
+before a successful save, `--resume` restores the last saved state.
+
+See the [breaking change note](docs/spec/v2.md#breaking-change-single-transcript-sessions-unreleased)
+for removed flags, SDK exports, and legacy session compatibility.
 
 ## Architecture
 
@@ -999,7 +1015,7 @@ const ccr_retrieve_tool = franky.coding.tools.ccr_retrieve.tool();
 | `agent` | low-level loop (sequential + parallel-homogeneous), stateful `Agent` (worker thread + subscribers + steer/followUp drain) | ✅ |
 | `coding` tools | read, write, edit (atomic), bash (cwd-locked + env-denylist + §R), ls, find, grep (regex + gitignore), subagent (context_file), web_search, web_fetch, workspace, memory_save, memory_search, ccr_retrieve | ✅ |
 | `coding` modes | print, rpc (JSON-RPC), proxy (HTTP/SSE + web UI) | ✅ |
-| `coding` features | session persistence + branching + object-store + compaction, capability roles (§5.10), permission overlay foundation (§5.11), settings/auth/models JSON, bearer-token auth (`--auth-token` + `auth.json` round-trip), Tier-1 extensions | ✅ |
+| `coding` features | single-transcript session persistence + object-store + compaction, capability roles (§5.10), permission overlay foundation (§5.11), settings/auth/models JSON, bearer-token auth (`--auth-token` + `auth.json` round-trip), Tier-1 extensions | ✅ |
 
 **1100 tests** pass at the current cut across one library binary and the
 integration binaries (`agent_loop`, `agent_class`, `gitignore`,

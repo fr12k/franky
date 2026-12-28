@@ -122,9 +122,6 @@ pub fn helpHandler(ctx: *Ctx, _: []const []const u8) Error!void {
         \\  /model <id>    Hot-swap the active model
         \\  /thinking <l>  Set thinking level (off|minimal|low|medium|high|xhigh)
         \\  /compact       Trigger compaction now
-        \\  /branch <n>    Fork a new branch at the head
-        \\  /branches      List branches in the current session
-        \\  /checkout <n>  Switch to an existing branch
         \\  /export <fmt>  Dump the transcript
         \\  /template <n>  Expand a prompt template
         \\  /tools         List registered tools

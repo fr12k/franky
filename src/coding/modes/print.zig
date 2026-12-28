@@ -430,7 +430,6 @@ fn runPrint(
             .model_id = resolved.model_id,
             .api_tag = resolved.api_tag,
             .thinking_level = cfg.thinking.toString(),
-            .active_branch = session_state.tree.active,
         },
         .cost_state = &session_state.cost_state,
     };
@@ -655,12 +654,8 @@ fn runPrint(
     worker.join();
     worker_joined = true;
 
-    // Capture any partial turn left behind on error, then save branch metadata
-    // without rewriting the active transcript.
+    // Capture any partial turn left behind on error and checkpoint costs.
     persist_ctx.persist(&session_state.transcript, .checkpoint);
-    if (session_state.parent_dir != null) {
-        session_state.persistBranches(allocator, io);
-    }
 
     if (cfg.output_format == .json) {
         try writePrintResult(
@@ -761,6 +756,7 @@ const PersistCtx = struct {
 
     fn persist(self: *PersistCtx, transcript: *const agent.loop.Transcript, reason: persistence_mod.IncrementalSave.SaveReason) void {
         session_create.persistLive(&self.writer, self.info, transcript, self.cost_state, reason) catch |err| {
+            self.writer.invalidate();
             ai.log.log(.err, "session", "persist_failed", "error={s}", .{@errorName(err)});
         };
     }

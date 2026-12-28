@@ -55,11 +55,10 @@ For each item below, first determine whether it is still present and in scope. R
 Treat the following as separate verification tasks; they should not be collapsed into one happy-path rewrite test.
 
 - [ ] **Cost state:** verify that rewrite preserves or deliberately recomputes token/cost accounting, without dropping historical usage or double-counting it after resume.
-- [ ] **Branch errors:** verify that failures while reading, writing, or switching branches are propagated and leave the original session usable. Check error messages and cleanup of partial state.
-- [ ] **Header active branch:** verify that rewritten session metadata identifies the actual active branch and remains consistent with the branch contents after resume.
+- [x] **Branch errors and header active branch:** no longer applicable; session branching and active-branch metadata were removed in the single-transcript format (see `docs/spec/v2.md`, “Breaking change: single-transcript sessions”).
 - [ ] **Raw tool arguments:** verify that rewrite retains the original raw tool-call arguments where required, rather than replacing them with lossy formatting or normalized data that changes replay behavior.
 - [ ] **Object-store durability:** verify the required persistence ordering for objects referenced by a rewritten session. A session must not become durable while referencing objects that can still be lost; check flush/sync, atomic publication, and failure recovery according to the storage contract.
-- [ ] Add interruption/failure-injection tests as well as round-trip tests covering branch selection, accounting, replay, and process restart.
+- [ ] Add interruption/failure-injection tests as well as round-trip tests covering accounting, replay, and process restart.
 
 ### Print mode after session resume
 

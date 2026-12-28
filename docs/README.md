@@ -1,6 +1,7 @@
 # franky docs
 
-The whole map.
+The whole map. For current session behavior and compatibility, see the
+[single-transcript breaking change note](spec/v2.md#breaking-change-single-transcript-sessions-unreleased).
 
 ## spec/ — authoritative version-by-version contract
 
@@ -16,7 +17,7 @@ The whole map.
 | Subdir | Status |
 |---|---|
 | [`design/open/`](design/open/) | Pending review or partial implementation. Each file marks decisions with `✓ accept` / `→ <override>` / `?`. |
-| [`design/decided/`](design/decided/) | Historical record of resolved designs. The shipped behavior lives in `spec/v1.md`'s row table — these docs are the *paper trail* of how those rows came to be. |
+| [`design/decided/`](design/decided/) | Historical record of resolved designs. Consult the active spec for current behavior; these docs are the *paper trail* of how decisions came to be. |
 
 ## limits/ — capacity & design-parameter notes
 

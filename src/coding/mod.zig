@@ -52,7 +52,6 @@ pub const role = @import("security/role.zig");
 pub const permissions = @import("security/permissions.zig");
 pub const auth = @import("security/auth.zig");
 pub const object_store = @import("session/object_store.zig");
-pub const branching = @import("session/branching.zig");
 pub const compaction = @import("session/compaction.zig");
 pub const replay = @import("session/replay.zig");
 pub const compression = @import("compression.zig");
@@ -125,7 +124,6 @@ test {
     _ = permissions; // backward compat alias
     _ = auth; // backward compat alias
     _ = object_store; // backward compat alias
-    _ = branching; // backward compat alias
     _ = compaction; // backward compat alias
     _ = replay; // backward compat alias
     _ = compression;
