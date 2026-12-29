@@ -11,12 +11,11 @@
 //!
 //! End-to-end dispatch (v1.5.1):
 //!
-//!   - `run(allocator, io, transcript, tree, config)` — the
-//!     full §E.3 + §E.4 round-trip: forks a `pre-compact-<ts>`
-//!     branch in `tree`, renders the span into a summarization
-//!     prompt, calls the registered provider, and replaces the
-//!     span in `transcript` with a synthetic `compaction_summary`
-//!     custom-role message.
+//!   - `run(allocator, io, transcript, config)` — the §E.3 + §E.4
+//!     round-trip: renders the span into a summarization prompt,
+//!     calls the registered provider, and replaces the span in
+//!     `transcript` with a synthetic `compaction_summary` custom-role
+//!     message.
 //!   - `renderSpanAsPrompt` — §E.3 user-message body builder.
 //!   - `summarizer_system_prompt` — §E.3 system-prompt constant.
 //!
@@ -26,7 +25,6 @@
 //! `"Earlier in this conversation:\n\n"`.
 
 const std = @import("std");
-const branching = @import("branching.zig");
 const at = @import("../../agent/types.zig");
 // Transcript / AgentMessage contract types now live in
 // agent/types.zig (the contract module). Previously this file
@@ -292,8 +290,7 @@ pub const CompactConfig = struct {
     registry: *const registry_mod.Registry,
     stream_options: registry_mod.StreamOptions = .{},
     pinned: []const bool,
-    /// Wall-clock millis — used to name the checkpoint branch
-    /// (`pre-compact-<ts>`) and tagged onto the synthetic
+    /// Wall-clock millis tagged onto the synthetic
     /// `compaction_summary` message.
     timestamp_ms: i64,
     /// When set, the summarization round-trip uses this model
@@ -318,21 +315,16 @@ pub const CompactError = error{
     SummarizerFailed,
     /// The provider finished but produced no usable text.
     EmptySummary,
-    /// The branch checkpoint could not be created (e.g., name
-    /// clash). Compaction aborts before any mutation.
-    BranchCheckpointFailed,
 };
 
 /// §E.3 + §E.4: run one compaction round. On `proceeded=true`,
 /// `transcript.messages[result.span_start]` is the new synthetic
-/// `compaction_summary` message (custom role), and the tree has a
-/// new `pre-compact-<timestamp_ms>` branch rooted at the original
-/// span start. On `proceeded=false`, nothing is mutated.
+/// `compaction_summary` message (custom role). On `proceeded=false`,
+/// nothing is mutated.
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
     transcript: *at.Transcript,
-    tree: *branching.Tree,
     config: CompactConfig,
 ) !CompactResult {
     std.debug.assert(config.pinned.len == transcript.messages.items.len);
@@ -351,23 +343,12 @@ pub fn run(
         .span_end = 0,
     };
 
-    // 2. Checkpoint the current branch before we mutate.
-    const branch_name = try std.fmt.allocPrint(
-        allocator,
-        "pre-compact-{d}",
-        .{config.timestamp_ms},
-    );
-    defer allocator.free(branch_name);
-    tree.fork(branch_name, tree.active, decision.compactable_start) catch {
-        return error.BranchCheckpointFailed;
-    };
-
-    // 3. Render the §E.3 summarization prompt body.
+    // 2. Render the §E.3 summarization prompt body.
     const span = transcript.messages.items[decision.compactable_start..decision.compactable_end];
     const prompt_body = try renderSpanAsPrompt(allocator, span);
     defer allocator.free(prompt_body);
 
-    // 4. Dispatch a one-shot summarizer call.
+    // 3. Dispatch a one-shot summarizer call.
     const model = config.summarizer_model orelse config.model;
     const summary = try runSummarizer(
         allocator,
@@ -384,7 +365,7 @@ pub fn run(
         return error.EmptySummary;
     }
 
-    // 5. Splice: remove [start, end), insert the synthetic message at `start`.
+    // 4. Splice: remove [start, end), insert the synthetic message at `start`.
     const replaced_count = decision.compactable_end - decision.compactable_start;
     try replaceSpanWithSummary(
         allocator,
@@ -766,7 +747,7 @@ test "renderSpanAsPrompt: text, tool-call, tool-result formatted per §E.3" {
     try testing.expect(std.mem.indexOf(u8, body, "one.txt") != null);
 }
 
-test "run: forks a pre-compact branch and splices compaction_summary in" {
+test "run: splices compaction_summary into the transcript" {
     var threaded = test_h.threadedIo();
     defer threaded.deinit();
     const io = threaded.io();
@@ -807,20 +788,12 @@ test "run: forks a pre-compact branch and splices compaction_summary in" {
         .userdata = @ptrCast(&fp),
     });
 
-    var tree = try branching.Tree.init(gpa);
-    defer tree.deinit();
-    // The tree appends one Tree.appendOnActive per message in
-    // production; we simulate that here so the fork point lines
-    // up.
-    var j: u32 = 0;
-    while (j < 12) : (j += 1) try tree.appendOnActive(null);
-
     const pinned = try gpa.alloc(bool, 12);
     defer gpa.free(pinned);
     @memset(pinned, false);
 
     var cancel: stream_mod.Cancel = .{};
-    const result = try run(gpa, io, &transcript, &tree, .{
+    const result = try run(gpa, io, &transcript, .{
         .model = .{ .id = "faux-1", .provider = "faux", .api = "faux", .context_window = 100 },
         .registry = &reg,
         .stream_options = .{ .cancel = &cancel },
@@ -846,8 +819,19 @@ test "run: forks a pre-compact branch and splices compaction_summary in" {
     try testing.expectEqual(@as(usize, 1), summary_msg.content.len);
     try testing.expect(std.mem.indexOf(u8, summary_msg.content[0].text.text, "SUMMARY") != null);
 
-    // Tree gained a `pre-compact-<ts>` branch rooted at the span start.
-    try testing.expect(tree.branches.get("pre-compact-1714000000000") != null);
+    try testing.expectEqual(@as(i64, 1_714_000_000_000), summary_msg.timestamp);
+    try testing.expectEqual(result.span_end - result.span_start, result.replaced_count);
+
+    // The messages outside the compacted span retain their order and contents.
+    for (transcript.messages.items, 0..) |message, index| {
+        if (index == result.span_start) continue;
+        const original_index = if (index < result.span_start) index else index + result.replaced_count - 1;
+        const expected_text = try std.fmt.allocPrint(gpa, "message number {d:>2} body text", .{original_index});
+        defer gpa.free(expected_text);
+        try testing.expectEqual(if (original_index % 2 == 0) types.Role.user else types.Role.assistant, message.role);
+        try testing.expectEqual(@as(i64, @intCast(100 + original_index)), message.timestamp);
+        try testing.expectEqualStrings(expected_text, message.content[0].text.text);
+    }
 }
 
 test "run: proceed=false when the span is too short, no mutation" {
@@ -875,12 +859,10 @@ test "run: proceed=false when the span is too short, no mutation" {
     // No provider registered — proving `run` doesn't dispatch when
     // proceed=false.
 
-    var tree = try branching.Tree.init(gpa);
-    defer tree.deinit();
     const pinned = [_]bool{ false, false, false };
     var cancel: stream_mod.Cancel = .{};
 
-    const result = try run(gpa, io, &transcript, &tree, .{
+    const result = try run(gpa, io, &transcript, .{
         .model = .{ .id = "faux-1", .provider = "faux", .api = "faux", .context_window = 100 },
         .registry = &reg,
         .stream_options = .{ .cancel = &cancel },
@@ -889,7 +871,15 @@ test "run: proceed=false when the span is too short, no mutation" {
         .cancel = &cancel,
     });
     try testing.expect(!result.proceeded);
+    try testing.expectEqual(@as(u32, 0), result.replaced_count);
+    try testing.expectEqual(@as(u32, 0), result.span_start);
+    try testing.expectEqual(@as(u32, 0), result.span_end);
     try testing.expectEqual(orig_len, transcript.messages.items.len);
+    for (transcript.messages.items, 0..) |message, index| {
+        try testing.expectEqual(if (index % 2 == 0) types.Role.user else types.Role.assistant, message.role);
+        try testing.expectEqual(@as(i64, @intCast(index)), message.timestamp);
+        try testing.expectEqualStrings("x", message.content[0].text.text);
+    }
 }
 
 fn fauxStreamShim(ctx: registry_mod.StreamCtx) anyerror!void {
@@ -934,16 +924,12 @@ test "run: empty summarizer output → EmptySummary error" {
         .userdata = @ptrCast(&fp),
     });
 
-    var tree = try branching.Tree.init(gpa);
-    defer tree.deinit();
-    var j: u32 = 0;
-    while (j < 12) : (j += 1) try tree.appendOnActive(null);
     const pinned = try gpa.alloc(bool, 12);
     defer gpa.free(pinned);
     @memset(pinned, false);
 
     var cancel: stream_mod.Cancel = .{};
-    const err = run(gpa, io, &transcript, &tree, .{
+    const err = run(gpa, io, &transcript, .{
         .model = .{ .id = "faux-1", .provider = "faux", .api = "faux", .context_window = 100 },
         .registry = &reg,
         .stream_options = .{ .cancel = &cancel },
@@ -952,6 +938,14 @@ test "run: empty summarizer output → EmptySummary error" {
         .cancel = &cancel,
     });
     try testing.expectError(error.EmptySummary, err);
+    try testing.expectEqual(@as(usize, 12), transcript.messages.items.len);
+    for (transcript.messages.items, 0..) |message, index| {
+        const expected_text = try std.fmt.allocPrint(gpa, "message number {d:>2} body text", .{index});
+        defer gpa.free(expected_text);
+        try testing.expectEqual(if (index % 2 == 0) types.Role.user else types.Role.assistant, message.role);
+        try testing.expectEqual(@as(i64, @intCast(index)), message.timestamp);
+        try testing.expectEqualStrings(expected_text, message.content[0].text.text);
+    }
 }
 
 test "messageTokens: english-rate heuristic on mixed content" {

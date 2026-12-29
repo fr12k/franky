@@ -465,13 +465,6 @@ pub const Session = struct {
     // `<parent_dir>/<session_id>/{session.json, transcript.jsonl}`
     // atomically. `--no-session` disables persistence and leaves
     // both disk fields null.
-    //
-    // v1.7.6 dropped the in-memory branch tree from proxy mode
-    // (the /branch /branches /checkout slash handlers added in
-    // v1.7.5 are gone too). Branching for the web UI was
-    // speculative; the engine + print-mode `--fork`/`--checkout`
-    // CLI surface remain intact in `coding/branching.zig` for
-    // users who want it via shell.
     session_id: []u8,
     parent_dir: ?[]u8,
     created_at_ms: i64,
@@ -1673,17 +1666,9 @@ fn editHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!void 
 
 // ─── v1.7.10 — /compact ────────────────────────────────────────
 //
-// Wraps `coding.compaction.run` for the proxy. The compaction
-// engine takes a `*branching.Tree` so it can fork a
-// `pre-compact-<ts>` checkpoint before mutating the transcript.
-// v1.7.6 dropped `Tree` from the proxy `Session` (web UI is a
-// linear-conversation model, no branch surface). For /compact
-// we materialize a throwaway local tree that mirrors the
-// transcript length, run the round-trip, then drop it. The
-// resulting transcript carries the synthetic
-// `compaction_summary` custom-role message; rehydration on
-// `turn_restarted` paints it as a system note via the
-// `renderTranscriptForUi` projection.
+// The compacted transcript carries a synthetic `compaction_summary`
+// custom-role message. Rehydration on `turn_restarted` paints it as a
+// system note via the `renderTranscriptForUi` projection.
 fn compactHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!void {
     const px = proxySlashCtx(ctx);
     const session = px.session;
@@ -1692,23 +1677,6 @@ fn compactHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!vo
     if (msg_count == 0) {
         try ctx.output.appendSlice(ctx.allocator, "Transcript is empty — nothing to compact.");
         return;
-    }
-
-    // Throwaway tree: `compaction.run` only uses it to fork a
-    // checkpoint branch. We mirror the transcript length so the
-    // fork's `fork_index = compactable_start` falls inside
-    // `parent.message_count`, satisfying §H.4's invariant.
-    var tree = franky.coding.branching.Tree.init(ctx.allocator) catch {
-        try ctx.output.appendSlice(ctx.allocator, "Compaction failed: out of memory.");
-        return;
-    };
-    defer tree.deinit();
-    var i: usize = 0;
-    while (i < msg_count) : (i += 1) {
-        tree.appendOnActive(null) catch {
-            try ctx.output.appendSlice(ctx.allocator, "Compaction failed: tree append.");
-            return;
-        };
     }
 
     // `pinned` is required to be the same length as the transcript
@@ -1756,13 +1724,11 @@ fn compactHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!vo
         session.allocator,
         session.io,
         &session.transcript,
-        &tree,
         cfg,
     ) catch |e| {
         const detail = switch (e) {
             error.SummarizerFailed => "summarizer call failed",
             error.EmptySummary => "summarizer returned no usable text",
-            error.BranchCheckpointFailed => "branch checkpoint failed",
             error.OutOfMemory => "out of memory",
             else => "unexpected error",
         };
@@ -1811,13 +1777,12 @@ fn compactHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!vo
         return;
     }
 
+    // Compaction is a non-prefix mutation: force an atomic rewrite instead
+    // of appending to the old history. On failure persistSession logs the
+    // error and leaves the writer invalidated for the next normal save.
     if (session.persist_writer) |*writer| writer.invalidate();
-    // Persist the trimmed transcript so a reload doesn't lose
-    // the compaction. `turn_restarted` is the closest matching
-    // side-effect: it tells the UI to clear + rehydrate from
-    // the server's projection, which now includes the
-    // compaction_summary message.
     persistSession(session, .messages);
+    // Rehydrate the UI from the in-memory transcript even if saving failed.
     px.side_effect = .turn_restarted;
 
     var msg: std.ArrayList(u8) = .empty;
@@ -1826,7 +1791,7 @@ fn compactHandler(ctx: *slash_mod.Ctx, _: []const []const u8) slash_mod.Error!vo
     const replaced_str = std.fmt.bufPrint(&num_buf, "{d}", .{result.replaced_count}) catch "?";
     try msg.appendSlice(ctx.allocator, "Compacted ");
     try msg.appendSlice(ctx.allocator, replaced_str);
-    try msg.appendSlice(ctx.allocator, " messages into a summary. Earlier history is preserved on the `pre-compact-<ts>` branch on disk.");
+    try msg.appendSlice(ctx.allocator, " messages into a summary.");
     try ctx.output.appendSlice(ctx.allocator, msg.items);
 }
 
@@ -2023,9 +1988,9 @@ fn persistSession(session: *Session, reason: session_mod.IncrementalSave.SaveRea
         .model_id = session.provider.model_id,
         .api_tag = session.provider.api_tag,
         .thinking_level = session.cfg.thinking.toString(),
-        .active_branch = "main",
     };
     session_create.persistLive(&session.persist_writer.?, info, &session.transcript, &session.cost_state, reason) catch |err| {
+        session.persist_writer.?.invalidate();
         ai.log.log(.warn, "proxy", "session_save_failed", "id={s} error={s}", .{
             session.session_id,
             @errorName(err),
@@ -5689,12 +5654,15 @@ test "proxy: persistSession round-trips through readSessionHeader" {
     defer session_mod.freeSessionHeader(gpa, header);
     try testing.expectEqualStrings(session.session_id, header.id);
     try testing.expect(std.mem.indexOf(u8, header.title, "remembered") != null);
+    const id = try gpa.dupe(u8, session.session_id);
+    defer gpa.free(id);
 
     session.deinit();
     closed = true;
-    var transcript = try session_mod.readTranscript(gpa, io, sd);
-    defer transcript.deinit();
-    try testing.expectEqual(@as(u64, 7), transcript.cost_state.?.total_api_duration_ms);
+    var loaded = try session_mod.load(gpa, io, base, id);
+    defer loaded.deinit(gpa);
+    try testing.expectEqualStrings("remembered", loaded.transcript.messages.items[0].content[0].text.text);
+    try testing.expectEqual(@as(u64, 7), loaded.transcript.cost_state.?.total_api_duration_ms);
 }
 
 test "proxy: completed prompt checkpoints costs before teardown and busy shutdown does not wait" {
@@ -6287,6 +6255,116 @@ test "slash: /compact on short transcript reports not-yet-compactable" {
     try testing.expectEqual(SlashSideEffect.none, px.side_effect);
     // Transcript untouched.
     try testing.expectEqual(orig_len, session.transcript.messages.items.len);
+}
+
+test "slash: failed compaction save keeps disk history and retries a full rewrite" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    var cfg = try cli_mod.parse(gpa, &.{"franky"});
+    defer cfg.deinit();
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var session: Session = undefined;
+    try initSessionForTestWithDir(&session, gpa, io, &cfg, &env, base);
+    defer session.deinit();
+    session.provider.context_window = 100;
+    session.cost_state.total_api_duration_ms = 42;
+
+    // The first user message survives compaction and is stored out of line.
+    for (0..12) |i| {
+        const text = if (i == 0) blk: {
+            const large = try gpa.alloc(u8, 33 * 1024);
+            @memset(large, 'x');
+            break :blk large;
+        } else try std.fmt.allocPrint(gpa, "message number {d:>2} body text", .{i});
+        const blocks = try gpa.alloc(ai.types.ContentBlock, 1);
+        blocks[0] = .{ .text = .{ .text = text } };
+        try session.transcript.append(.{
+            .role = if (i % 2 == 0) .user else .assistant,
+            .content = blocks,
+            .timestamp = @intCast(100 + i),
+        });
+    }
+    persistSession(&session, .checkpoint);
+    const dir = try std.fs.path.join(gpa, &.{ base, session.session_id });
+    defer gpa.free(dir);
+    const transcript_path = try std.fs.path.join(gpa, &.{ dir, "transcript.jsonl" });
+    defer gpa.free(transcript_path);
+    const before = try session_mod.readWholeFile(gpa, io, transcript_path);
+    defer gpa.free(before);
+    try testing.expect(std.mem.indexOf(u8, before, "\"type\":\"ref\"") != null);
+
+    // A directory at the header destination makes the rewrite fail without
+    // modifying the transcript or relying on platform-specific permissions.
+    const header = try std.fs.path.join(gpa, &.{ dir, "session.json" });
+    defer gpa.free(header);
+    const header_saved = try std.fs.path.join(gpa, &.{ dir, "session.json.saved" });
+    defer gpa.free(header_saved);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.rename(header, cwd, header_saved, io);
+    try cwd.createDirPath(io, header);
+
+    try session.faux.push(.{ .events = &.{
+        .{ .text = .{ .text = "SUMMARY: compacted history", .chunk_size = 8 } },
+    } });
+    var reg = try buildProxySlashRegistry(gpa);
+    defer reg.deinit();
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(gpa);
+    var px = ProxySlashCtx{ .session = &session };
+    defer if (px.data_json) |d| gpa.free(d);
+    var sctx = slash_mod.Ctx{ .userdata = @ptrCast(&px), .output = &output, .allocator = gpa };
+    try reg.dispatch(&sctx, "/compact");
+    try testing.expectEqual(SlashSideEffect.turn_restarted, px.side_effect);
+    try testing.expect(std.mem.indexOf(u8, output.items, "Compacted ") != null);
+    try testing.expect(session.transcript.messages.items.len < 12);
+    const after_failure = try session_mod.readWholeFile(gpa, io, transcript_path);
+    defer gpa.free(after_failure);
+    try testing.expectEqualStrings(before, after_failure);
+    try cwd.deleteTree(io, header);
+    try cwd.rename(header_saved, cwd, header, io);
+    var old = try session_mod.load(gpa, io, base, session.session_id);
+    defer old.deinit(gpa);
+    try testing.expectEqual(@as(usize, 12), old.transcript.messages.items.len);
+    try testing.expectEqual(@as(u64, 42), old.transcript.cost_state.?.total_api_duration_ms);
+    try testing.expectEqual(@as(usize, 33 * 1024), old.transcript.messages.items[0].content[0].text.text.len);
+    // Grow beyond the old cursor before saving; a stale incremental cursor
+    // would append to the pre-compaction history instead of rewriting it.
+    while (session.transcript.messages.items.len <= 12) {
+        const blocks = try gpa.alloc(ai.types.ContentBlock, 1);
+        blocks[0] = .{ .text = .{ .text = try gpa.dupe(u8, "after compaction") } };
+        try session.transcript.append(.{ .role = .user, .content = blocks, .timestamp = 200 });
+    }
+    persistSession(&session, .turn_complete);
+    var saved = try session_mod.readTranscript(gpa, io, dir);
+    defer saved.deinit();
+    try testing.expectEqual(session.transcript.messages.items.len, saved.messages.items.len);
+    try testing.expectEqual(@as(u64, 42), saved.cost_state.?.total_api_duration_ms);
+    try testing.expectEqual(@as(usize, 33 * 1024), saved.messages.items[0].content[0].text.text.len);
+    var found_summary = false;
+    for (saved.messages.items) |message| {
+        if (message.custom_role) |role| {
+            if (std.mem.eql(u8, role, "compaction_summary")) found_summary = true;
+        }
+    }
+    try testing.expect(found_summary);
+
+    // The live session also continues using incremental saves after recovery.
+    const blocks = try gpa.alloc(ai.types.ContentBlock, 1);
+    blocks[0] = .{ .text = .{ .text = try gpa.dupe(u8, "next turn") } };
+    try session.transcript.append(.{ .role = .user, .content = blocks, .timestamp = 201 });
+    persistSession(&session, .turn_complete);
+    var appended = try session_mod.readTranscript(gpa, io, dir);
+    defer appended.deinit();
+    try testing.expectEqual(session.transcript.messages.items.len, appended.messages.items.len);
+    try testing.expectEqualStrings("next turn", appended.messages.items[appended.messages.items.len - 1].content[0].text.text);
+    try testing.expectEqual(@as(u64, 42), appended.cost_state.?.total_api_duration_ms);
 }
 
 test "slash: /restart sets side_effect + flag" {

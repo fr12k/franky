@@ -100,7 +100,6 @@ const coding = @import("coding/mod.zig");
 pub const tools = coding.tools;
 pub const session = coding.session;
 pub const compaction = coding.compaction;
-pub const branching = coding.branching;
 pub const object_store = coding.object_store;
 pub const slash = coding.slash;
 pub const models = coding.models;

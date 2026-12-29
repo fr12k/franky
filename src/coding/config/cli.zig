@@ -17,9 +17,8 @@
 //!   -h / --help                Show usage and exit(0)
 //!   --version                  Print version and exit(0)
 //!
-//! Unknown flags are collected into `unknown_flags` (they would be routed to
-//! extensions per §5.6 once we have a loader). Positional arguments are
-//! joined with spaces into `prompt`.
+//! Unrecognized flags are treated as positional arguments. Removed session
+//! branching flags are rejected. Positionals are joined with spaces into `prompt`.
 
 const std = @import("std");
 const types = @import("../../ai/types.zig");
@@ -121,18 +120,6 @@ pub const Config = struct {
     show_version: bool = false,
 
     // ── v0.10.0 extended flags ────────────────────────────────────
-    /// `--continue` — resume the most-recent session for the current
-    /// `--session-dir`. `--resume <id>` keeps working too.
-    continue_session: bool = false,
-    /// `--fork <name>` — create a new branch at the current head
-    /// before appending the prompt. Requires the v0.6.2 branching
-    /// integration to actually take effect.
-    fork_branch: ?[]const u8 = null,
-    /// `--checkout <name>` — resume a specific branch instead of
-    /// the session's saved active branch (v1.7.0). Loads
-    /// `<session_dir>/transcripts/<name>.jsonl` on top of the tree
-    /// metadata; pairs naturally with `--resume <id>`.
-    checkout_branch: ?[]const u8 = null,
     /// `--role <name>` — capability tier (`read`/`plan`/`code`/
     /// `full`). Filters which built-in tools the agent registry
     /// contains + drives the runtime role gate. Default `plan`
@@ -545,10 +532,6 @@ fn applyBoolFlag(cfg: *Config, name: []const u8) bool {
         cfg.text_tool_call_fallback = true;
         return true;
     }
-    if (std.mem.eql(u8, name, "--continue")) {
-        cfg.continue_session = true;
-        return true;
-    }
     if (std.mem.eql(u8, name, "--offline")) {
         cfg.offline = true;
         return true;
@@ -714,10 +697,6 @@ fn applyValuedFlag(cfg: *Config, name: []const u8, inline_value: ?[]const u8, i:
         cfg.session_dir = try a.dupe(u8, try takeValue(argv, i, inline_value));
     } else if (std.mem.eql(u8, name, "--resume")) {
         cfg.resume_id = try a.dupe(u8, try takeValue(argv, i, inline_value));
-    } else if (std.mem.eql(u8, name, "--fork")) {
-        cfg.fork_branch = try a.dupe(u8, try takeValue(argv, i, inline_value));
-    } else if (std.mem.eql(u8, name, "--checkout")) {
-        cfg.checkout_branch = try a.dupe(u8, try takeValue(argv, i, inline_value));
     } else if (std.mem.eql(u8, name, "--role")) {
         cfg.role = try a.dupe(u8, try takeValue(argv, i, inline_value));
     } else if (std.mem.eql(u8, name, "--export")) {
@@ -866,9 +845,6 @@ pub const usage_text: []const u8 =
     \\  --mode MODE                  print | rpc | proxy
     \\  --output-format FORMAT       Print-mode stdout: text | json [default: text]
     \\  --proxy-port N               TCP port for --mode proxy (§4.7) [default: 8787]
-    \\  --continue                   Resume the most-recent session in session-dir
-    \\  --fork NAME                  Fork a new branch at the current head (§5.1)
-    \\  --checkout NAME              Resume the named branch (v1.7.0); pairs with --resume
     \\  --role NAME                  Capability tier: read|plan|code|full (default plan)
     \\  --export FORMAT              Dump transcript (markdown|json) and exit
     \\  --tools LIST                 Comma-separated tool subset for this run
@@ -1095,10 +1071,14 @@ test "parse: positional after --" {
 
 // ─── v0.10.0 extended flags ──────────────────────────────────────
 
-test "parse: --continue sets the flag" {
-    var cfg = try parse(testing.allocator, &.{ "franky", "--continue" });
+test "parse: unrecognized flags still become prompt text" {
+    var cfg = try parse(testing.allocator, &.{ "franky", "--unknown", "value" });
     defer cfg.deinit();
-    try testing.expect(cfg.continue_session);
+    try testing.expectEqualStrings("--unknown value", cfg.prompt);
+}
+
+test "usage: session resume flag is present" {
+    try testing.expect(std.mem.indexOf(u8, usage_text, "--resume") != null);
 }
 
 test "parse: --image repeatable + --force-image + --image-stdin" {
@@ -1129,12 +1109,6 @@ test "parse: --image=path inline form" {
     defer cfg.deinit();
     try testing.expectEqual(@as(usize, 1), cfg.images.len);
     try testing.expectEqualStrings("/x.png", cfg.images[0]);
-}
-
-test "parse: --fork captures the branch name" {
-    var cfg = try parse(testing.allocator, &.{ "franky", "--fork", "experiment" });
-    defer cfg.deinit();
-    try testing.expectEqualStrings("experiment", cfg.fork_branch.?);
 }
 
 test "parse: --export + --offline combined" {
@@ -1216,8 +1190,6 @@ test "parse: --theme accepts both --theme and --themes spelling" {
 test "parse: every v0.10.0 flag defaults to null/false" {
     var cfg = try parse(testing.allocator, &.{"franky"});
     defer cfg.deinit();
-    try testing.expect(!cfg.continue_session);
-    try testing.expect(cfg.fork_branch == null);
     try testing.expect(cfg.export_format == null);
     try testing.expect(cfg.tools_filter == null);
     try testing.expect(cfg.skills_path == null);

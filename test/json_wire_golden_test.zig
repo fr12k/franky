@@ -7,7 +7,6 @@
 //!   - `ai.types.Usage`        (compute + omit_default + float_force_decimal + aliases + merge)
 //!   - `ai.types.Diagnostics`  (omit_default + null-optional omission)
 //!   - `coding.session.SessionHeader` (json_prefix version + camelCase renames)
-//!   - `coding.branching.Branch`      (omit_default on empty head_hash)
 //!   - `coding.auth.ProviderAuth`     (enum→wire-string + wire-twin delegation)
 //!   - `coding.model_catalog` Cost/Capabilities/Entry (shortest_float + renames)
 //!
@@ -20,7 +19,6 @@ const franky = @import("franky");
 
 const ai = franky.ai;
 const session = franky.coding.session;
-const branching = franky.coding.branching;
 const auth = franky.coding.auth;
 const models = franky.coding.model_catalog.models;
 
@@ -122,16 +120,13 @@ test "golden: SessionHeader emits version first, then camelCase fields" {
         .model = "m",
         .api = "a",
         .thinking_level = "off",
-        .active_branch = "main",
         .system_prompt_hash = "",
     };
     const json = try stringify(h);
     defer gpa.free(json);
 
     const version = session.current_session_version;
-    const expected = try std.fmt.allocPrint(gpa,
-        "{{\"version\":{},\"id\":\"01K\",\"createdAtMs\":100,\"updatedAtMs\":200,\"title\":\"t\",\"provider\":\"p\",\"model\":\"m\",\"api\":\"a\",\"thinkingLevel\":\"off\",\"activeBranch\":\"main\",\"systemPromptHash\":\"\"}}",
-        .{version});
+    const expected = try std.fmt.allocPrint(gpa, "{{\"version\":{},\"id\":\"01K\",\"createdAtMs\":100,\"updatedAtMs\":200,\"title\":\"t\",\"provider\":\"p\",\"model\":\"m\",\"api\":\"a\",\"thinkingLevel\":\"off\",\"systemPromptHash\":\"\"}}", .{version});
     defer gpa.free(expected);
     try testing.expectEqualStrings(expected, json);
 
@@ -142,37 +137,6 @@ test "golden: SessionHeader emits version first, then camelCase fields" {
     defer session.freeSessionHeader(gpa, back);
     try testing.expectEqualStrings("01K", back.id);
     try testing.expectEqual(@as(i64, 100), back.created_at_ms);
-}
-
-test "golden: Branch omits empty head_hash" {
-    const b = branching.Branch{
-        .name = "main",
-        .parent = null,
-        .fork_index = 0,
-        .message_count = 3,
-        .head_hash = "",
-    };
-    const json = try stringify(b);
-    defer gpa.free(json);
-    try testing.expectEqualStrings(
-        "{\"name\":\"main\",\"forkIndex\":0,\"messageCount\":3}",
-        json,
-    );
-
-    // With a head_hash it is emitted.
-    const b2 = branching.Branch{
-        .name = "feat",
-        .parent = "main",
-        .fork_index = 1,
-        .message_count = 2,
-        .head_hash = "abc123",
-    };
-    const json2 = try stringify(b2);
-    defer gpa.free(json2);
-    try testing.expectEqualStrings(
-        "{\"name\":\"feat\",\"parent\":\"main\",\"forkIndex\":1,\"messageCount\":2,\"headHash\":\"abc123\"}",
-        json2,
-    );
 }
 
 test "golden: ProviderAuth serializes enum as apiKey + camelCase optionals" {
@@ -307,18 +271,22 @@ test "e2e faux provider: usage flows through transcript.jsonl with json_meta wir
 
     var faux = faux_mod.FauxProvider.init(alloc);
     defer faux.deinit();
-    try faux.push(.{ .events = &.{
-        .{ .text = .{ .text = "hello world", .chunk_size = 4 } },
-        .{ .usage = .{
-            .input = 1000,
-            .output = 42,
-            .cache_read = 200,
-            .cache_write = 50,
-            .cost_input = 0.0, // whole-number → forced decimal
-            .cost_output = 1.5,
-        } },
-        .{ .done = .{ .stop_reason = .stop } },
-    } });
+    try faux.push(.{
+        .events = &.{
+            .{ .text = .{ .text = "hello world", .chunk_size = 4 } },
+            .{
+                .usage = .{
+                    .input = 1000,
+                    .output = 42,
+                    .cache_read = 200,
+                    .cache_write = 50,
+                    .cost_input = 0.0, // whole-number → forced decimal
+                    .cost_output = 1.5,
+                },
+            },
+            .{ .done = .{ .stop_reason = .stop } },
+        },
+    });
 
     var reg = ai.registry.Registry.init(alloc);
     defer reg.deinit();
@@ -358,7 +326,7 @@ test "e2e faux provider: usage flows through transcript.jsonl with json_meta wir
     defer _ = std.Io.Dir.cwd().deleteTree(io, "/tmp/franky_e2e_json_wire") catch {};
     try std.Io.Dir.cwd().createDirPath(io, sess_dir);
 
-    try session.writeTranscript(alloc, io, sess_dir, &transcript, "main", null, "sess-e2e");
+    try session.writeTranscript(alloc, io, sess_dir, &transcript, null, "sess-e2e");
 
     const jsonl_path = try std.fmt.allocPrint(alloc, "{s}/transcript.jsonl", .{sess_dir});
     defer alloc.free(jsonl_path);

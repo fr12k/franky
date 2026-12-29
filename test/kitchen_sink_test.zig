@@ -6,9 +6,7 @@
 //!   - multi-turn agent loop (Agent.prompt × N, transcript growth).
 //!   - parallel tool execution (completion order ≠ source order, but
 //!     source order preserved in transcript).
-//!   - compaction round (selectSpan + runSummarizer + branch
-//!     checkpoint via branching.Tree).
-//!   - branch-and-fork cycle (tree.fork + switchTo + isForkLegal).
+//!   - compaction round (selectSpan + runSummarizer).
 //!   - session persistence with object_store `$ref` extraction for
 //!     ≥ 32 KiB content blocks (load round-trips the payload).
 //!   - full stack smoke: Agent + session.save + session.load +
@@ -29,7 +27,6 @@ const ai = franky.ai;
 const agent_mod = franky.agent;
 const at = franky.agent.types;
 const session_mod = franky.coding.session;
-const branching_mod = franky.coding.branching;
 const compaction_mod = franky.coding.compaction;
 const object_store_mod = franky.coding.object_store;
 const rpc_mod = franky.coding.rpc;
@@ -85,7 +82,7 @@ test "kitchen-sink: three prompts through Agent append 6 messages" {
 
 // ─── 2. compaction round ──────────────────────────────────────────
 
-test "kitchen-sink: compaction round checkpoints + replaces span" {
+test "kitchen-sink: compaction round replaces span" {
     var threaded = franky.test_helpers.threadedIo();
     defer threaded.deinit();
     const io = threaded.io();
@@ -120,17 +117,12 @@ test "kitchen-sink: compaction round checkpoints + replaces span" {
         .userdata = @ptrCast(&faux),
     });
 
-    var tree = try branching_mod.Tree.init(gpa);
-    defer tree.deinit();
-    var n: u32 = 0;
-    while (n < 14) : (n += 1) try tree.appendOnActive(null);
-
     const pinned = try gpa.alloc(bool, 14);
     defer gpa.free(pinned);
     @memset(pinned, false);
 
     var cancel: ai.stream.Cancel = .{};
-    const result = try compaction_mod.run(gpa, io, &transcript, &tree, .{
+    const result = try compaction_mod.run(gpa, io, &transcript, .{
         .model = .{ .id = "faux-1", .provider = "faux", .api = "faux", .context_window = 100 },
         .registry = &reg,
         .stream_options = .{ .cancel = &cancel },
@@ -140,7 +132,6 @@ test "kitchen-sink: compaction round checkpoints + replaces span" {
     });
     try testing.expect(result.proceeded);
     try testing.expect(result.replaced_count >= 4);
-    try testing.expect(tree.branches.get("pre-compact-1714100000000") != null);
 
     // Spliced summary is a custom-role message.
     const summary = transcript.messages.items[result.span_start];
@@ -165,64 +156,6 @@ test "kitchen-sink: compaction_summary → user with conversation-history prefix
     try testing.expectEqual(@as(usize, 1), out.len);
     try testing.expectEqual(ai.types.Role.user, out[0].role);
     try testing.expect(std.mem.startsWith(u8, out[0].content[0].text.text, "Earlier in this conversation:"));
-}
-
-// ─── 4. branch-and-fork cycle ─────────────────────────────────────
-
-test "kitchen-sink: fork + switchTo + message_count update" {
-    const gpa = testing.allocator;
-    var tree = try branching_mod.Tree.init(gpa);
-    defer tree.deinit();
-
-    // Simulate 5 messages on `main`.
-    var i: u32 = 0;
-    while (i < 5) : (i += 1) try tree.appendOnActive(null);
-    try testing.expectEqualStrings("main", tree.active);
-    try testing.expectEqual(@as(u32, 5), tree.branches.get("main").?.message_count);
-
-    // Fork at index 3 → `experiment` inherits the first 3 messages.
-    try tree.fork("experiment", "main", 3);
-    try tree.switchTo("experiment");
-    try testing.expectEqualStrings("experiment", tree.active);
-    try testing.expectEqual(@as(u32, 3), tree.branches.get("experiment").?.message_count);
-
-    // Appending now grows the experiment branch, not main.
-    try tree.appendOnActive(null);
-    try testing.expectEqual(@as(u32, 4), tree.branches.get("experiment").?.message_count);
-    try testing.expectEqual(@as(u32, 5), tree.branches.get("main").?.message_count);
-
-    // Fork collision is rejected.
-    try testing.expectError(error.BranchExists, tree.fork("experiment", "main", 2));
-}
-
-// ─── 5. branch tree saveTree / loadTree round-trip ────────────────
-
-test "kitchen-sink: tree.json round-trip under a session dir" {
-    var threaded = franky.test_helpers.threadedIo();
-    defer threaded.deinit();
-    const io = threaded.io();
-    const gpa = testing.allocator;
-
-    const base = "/tmp/franky_kitchen_tree";
-    _ = std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    defer _ = std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    try std.Io.Dir.cwd().createDirPath(io, base);
-
-    var tree = try branching_mod.Tree.init(gpa);
-    defer tree.deinit();
-    var i: u32 = 0;
-    while (i < 4) : (i += 1) try tree.appendOnActive(null);
-    try tree.fork("bugfix", "main", 2);
-    try tree.switchTo("bugfix");
-
-    try branching_mod.saveTree(gpa, io, base, &tree);
-
-    var loaded = try branching_mod.loadTree(gpa, io, base);
-    defer loaded.deinit();
-    try testing.expectEqualStrings("bugfix", loaded.active);
-    try testing.expect(loaded.branches.get("bugfix") != null);
-    try testing.expect(loaded.branches.get("main") != null);
-    try testing.expectEqual(@as(u32, 2), loaded.branches.get("bugfix").?.fork_index);
 }
 
 // ─── 6. session persistence with $ref extraction ──────────────────
@@ -280,9 +213,9 @@ test "kitchen-sink: oversize block spills to objects/ and round-trips" {
     try testing.expectEqualSlices(u8, big, loaded.transcript.messages.items[0].content[0].text.text);
 }
 
-// ─── 7. session save + tree save together (full disk layout) ──────
+// ─── 7. single-transcript session disk layout ──────
 
-test "kitchen-sink: session + tree persist side by side" {
+test "kitchen-sink: session persists canonical files" {
     var threaded = franky.test_helpers.threadedIo();
     defer threaded.deinit();
     const io = threaded.io();
@@ -314,13 +247,8 @@ test "kitchen-sink: session + tree persist side by side" {
     };
     try session_mod.save(gpa, io, base, header, &transcript, null);
 
-    var tree = try branching_mod.Tree.init(gpa);
-    defer tree.deinit();
-    try tree.appendOnActive(null);
-    try branching_mod.saveTree(gpa, io, session_dir, &tree);
-
-    // All three canonical files exist.
-    for ([_][]const u8{ "session.json", "transcript.jsonl", "tree.json" }) |name| {
+    // Both canonical files exist.
+    for ([_][]const u8{ "session.json", "transcript.jsonl" }) |name| {
         const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ session_dir, name });
         defer gpa.free(path);
         var f = try std.Io.Dir.cwd().openFile(io, path, .{});
@@ -500,26 +428,6 @@ test "kitchen-sink: sdk.session round-trips a simple transcript" {
     defer loaded.deinit(gpa);
     try testing.expectEqual(@as(usize, 1), loaded.transcript.messages.items.len);
     try testing.expectEqualStrings("sdk hello", loaded.transcript.messages.items[0].content[0].text.text);
-}
-
-// ─── 13. branching fork at head is legal + divergence ────────────
-
-test "kitchen-sink: fork at head + diverge on child doesn't touch parent" {
-    const gpa = testing.allocator;
-    var tree = try branching_mod.Tree.init(gpa);
-    defer tree.deinit();
-
-    // 5 messages on main → fork at 5 (= head, legal).
-    var i: u32 = 0;
-    while (i < 5) : (i += 1) try tree.appendOnActive(null);
-    try tree.fork("feature", "main", 5);
-    try tree.switchTo("feature");
-
-    // Append 3 more on feature → parent unchanged.
-    var j: u32 = 0;
-    while (j < 3) : (j += 1) try tree.appendOnActive(null);
-    try testing.expectEqual(@as(u32, 8), tree.branches.get("feature").?.message_count);
-    try testing.expectEqual(@as(u32, 5), tree.branches.get("main").?.message_count);
 }
 
 // ─── 14. concurrent faux callers produce deterministic transcript ─

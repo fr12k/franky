@@ -1787,7 +1787,6 @@ fn persistSubagentSession(
         .model = args.model,
         .api = args.api,
         .thinking_level = args.thinking_level,
-        .active_branch = "main",
     }, args.transcript, null);
 
     // meta.json sidecar — debugging context. Anonymous wire-shaped struct;

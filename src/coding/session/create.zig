@@ -7,10 +7,9 @@
 //!
 //! The factory provides:
 //!   1. `SessionState` — canonical session-identity struct (id,
-//!      transcript, branch tree, parent dir).
+//!      transcript, parent dir).
 //!   2. `init()` — creates session identity from CLI config.
-//!   3. `persist()` — saves session + transcript + branch tree to
-//!      disk.
+//!   3. `persist()` — saves the session header and transcript to disk.
 //!
 //! Design invariant: zero A2A-specific logic. This module is a
 //! general-purpose SDK enrichment that benefits every extension
@@ -28,24 +27,18 @@ const agent = franky.agent;
 const compression_mod = franky.coding.compression;
 const cli_mod = franky.coding.cli;
 const session_mod = @import("mod.zig");
-const branching_mod = @import("branching.zig");
 const ccr_store_mod = @import("ccr_store.zig");
 
 // ─── SessionState ──────────────────────────────────────────────────
 
-/// Canonical session-identity data. Owns the transcript, branch tree,
-/// and arena for id/parent_dir strings.
+/// Canonical session-identity data. Owns the transcript and arena for
+/// id/parent_dir strings.
 pub const SessionState = struct {
     arena: std.heap.ArenaAllocator,
     session_id: []const u8,
     parent_dir: ?[]const u8,
     transcript: agent.loop.Transcript,
     created_at_ms: i64,
-    /// v1.6.0 — branch tree for this session. Loaded from
-    /// `<session_dir>/tree.json` on `--resume`, minted fresh
-    /// otherwise. Saved alongside `session.json`/`transcript.jsonl`
-    /// in `persist`.
-    tree: branching_mod.Tree,
     /// v3.0 — session-scoped CCR store for reversible compression.
     ccr_store: ccr_store_mod.CcrSessionStore,
     /// v3.0 — compression statistics for this session.
@@ -80,6 +73,7 @@ pub const SessionState = struct {
         cfg: *cli_mod.Config,
     ) !SessionState {
         var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
         const a = arena.allocator();
 
         const parent_dir: ?[]const u8 = if (cfg.no_session) null else blk: {
@@ -98,46 +92,17 @@ pub const SessionState = struct {
         // Case 1: --resume <sid> — load existing session.
         if (cfg.resume_id) |sid| {
             if (parent_dir == null) return error.ResumeFailed;
-            const loaded = session_mod.load(allocator, io, parent_dir.?, sid) catch |err| {
-                arena.deinit();
-                return err;
-            };
-            var transcript = loaded.transcript;
-            const created_ms = loaded.header.created_at_ms;
             const owned_id = try a.dupe(u8, sid);
-            session_mod.freeSessionHeader(allocator, loaded.header);
-            // Tree: `loadTree` tolerates missing file → fresh tree
-            // with default `main` branch.
-            const session_dir = try std.fs.path.join(a, &.{ parent_dir.?, owned_id });
-            var tree = branching_mod.loadTree(allocator, io, session_dir) catch try branching_mod.Tree.init(allocator);
-
-            // v1.7.0 — `--checkout <name>` swaps the transcript to
-            // the branch snapshot at resume time. Falls back to the
-            // already-loaded active transcript if the snapshot is
-            // missing (e.g. pre-v1.7 sessions that never wrote one).
-            if (cfg.checkout_branch) |name| {
-                tree.switchTo(name) catch {};
-                if (session_mod.readBranchTranscript(allocator, io, session_dir, name)) |snap| {
-                    transcript.deinit();
-                    transcript = snap;
-                } else |_| {
-                    ai.log.log(.warn, "session", "checkout_snapshot_missing", "branch={s}", .{name});
-                }
-            }
-
-            if (cfg.fork_branch) |name| {
-                const msg_count: u32 = @intCast(transcript.messages.items.len);
-                tree.fork(name, tree.active, msg_count) catch {};
-                tree.switchTo(name) catch {};
-                session_mod.writeBranchTranscript(allocator, io, session_dir, &transcript, name) catch {};
-            }
+            const loaded = try session_mod.load(allocator, io, parent_dir.?, owned_id);
+            defer session_mod.freeSessionHeader(allocator, loaded.header);
+            const transcript = loaded.transcript;
+            const created_ms = loaded.header.created_at_ms;
             var state = SessionState{
                 .arena = arena,
                 .session_id = owned_id,
                 .parent_dir = parent_dir,
                 .transcript = transcript,
                 .created_at_ms = created_ms,
-                .tree = tree,
                 .ccr_store = ccr_store_mod.CcrSessionStore.init(allocator, io),
                 // v1.32.0 — restore the cost-state accumulator from the
                 // loaded transcript so resumed sessions keep their
@@ -161,19 +126,12 @@ pub const SessionState = struct {
             break :blk try a.dupe(u8, u.asSlice());
         };
 
-        var tree = try branching_mod.Tree.init(allocator);
-        if (cfg.fork_branch) |name| {
-            tree.fork(name, tree.active, 0) catch {};
-            tree.switchTo(name) catch {};
-        }
-
         var state = SessionState{
             .arena = arena,
             .session_id = owned_id,
             .parent_dir = parent_dir,
             .transcript = agent.loop.Transcript.init(allocator),
             .created_at_ms = ai.stream.nowMillis(),
-            .tree = tree,
             .ccr_store = ccr_store_mod.CcrSessionStore.init(allocator, io),
         };
         state.ccr_ctx = .{ .store = &state.ccr_store, .stats = &state.compression_stats };
@@ -183,7 +141,6 @@ pub const SessionState = struct {
     pub fn deinit(self: *SessionState, allocator: std.mem.Allocator) void {
         _ = allocator;
         self.transcript.deinit();
-        self.tree.deinit();
         self.ccr_store.deinit();
         self.arena.deinit();
     }
@@ -192,7 +149,7 @@ pub const SessionState = struct {
         return self.session_id;
     }
 
-    /// Persist session + transcript + branch tree to disk.
+    /// Persist the session header, transcript, and cost state to disk.
     /// No-op when `parent_dir` is null (--no-session).
     pub fn persist(
         self: *SessionState,
@@ -214,31 +171,6 @@ pub const SessionState = struct {
         };
 
         try session_mod.save(allocator, io, parent, makeHeader(persist_info, &self.transcript), &self.transcript, &self.cost_state);
-        self.persistBranches(allocator, io);
-    }
-
-    /// Persist the branch tree and active-branch snapshot after saving the transcript.
-    pub fn persistBranches(self: *SessionState, allocator: std.mem.Allocator, io: std.Io) void {
-        const parent = self.parent_dir orelse return;
-        const session_dir = std.fs.path.join(allocator, &.{ parent, self.session_id }) catch |err| {
-            ai.log.log(.warn, "session", "branch_path_failed", "error={s}", .{@errorName(err)});
-            return;
-        };
-        defer allocator.free(session_dir);
-
-        const entry_maybe = self.tree.branches.getPtr(self.tree.active);
-        if (entry_maybe) |entry| {
-            entry.message_count = @intCast(self.transcript.messages.items.len);
-        }
-        branching_mod.saveTree(allocator, io, session_dir, &self.tree) catch |err| {
-            ai.log.log(.warn, "session", "tree_save_failed", "error={s}", .{@errorName(err)});
-        };
-
-        // v1.7.0 — also snapshot the active branch so
-        // `--checkout <branch>` can rehydrate that exact state on resume.
-        session_mod.writeBranchTranscript(allocator, io, session_dir, &self.transcript, self.tree.active) catch |err| {
-            ai.log.log(.warn, "session", "branch_snapshot_failed", "error={s}", .{@errorName(err)});
-        };
     }
 };
 
@@ -250,7 +182,6 @@ pub const PersistInfo = struct {
     model_id: []const u8,
     api_tag: []const u8,
     thinking_level: []const u8,
-    active_branch: []const u8 = "main",
 };
 
 pub fn computeTitle(transcript: *const agent.loop.Transcript) []const u8 {
@@ -272,7 +203,6 @@ fn makeHeader(info: PersistInfo, transcript: *const agent.loop.Transcript) sessi
         .model = info.model_id,
         .api = info.api_tag,
         .thinking_level = info.thinking_level,
-        .active_branch = info.active_branch,
     };
 }
 
