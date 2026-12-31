@@ -331,6 +331,19 @@ pub fn runFromSseWithTrace(
     }
 }
 
+/// Parse a content-block `index` field as a `u32`.
+///
+/// `utils.jsonInt` rejects absent fields, non-integers and negatives
+/// (returns `?u64`), but a hostile or schema-drifted provider could still
+/// send a value above `maxInt(u32)`. `@intCast` would then trip
+/// "integer cast truncated bits" and abort the process in safe builds —
+/// the same crash class as the null-unwrap this driver was hardened
+/// against. `std.math.cast` returns `null` instead, so out-of-range
+/// indices are skipped like any other malformed field.
+fn blockIndex(o: std.json.ObjectMap) ?u32 {
+    return std.math.cast(u32, utils.jsonInt(o, "index") orelse return null);
+}
+
 /// Per-stream state machine that translates Anthropic events into franky
 /// events. Anthropic's content-block model maps to our per-kind indexing
 /// via a tiny bookkeeping layer: anthropic's global `index` becomes our
@@ -404,7 +417,7 @@ const Driver = struct {
 
         if (std.mem.eql(u8, name, "content_block_start")) {
             self.parts_seen +%= 1;
-            const idx: u32 = @intCast(root.object.get("index").?.integer);
+            const idx = blockIndex(root.object) orelse return;
             const cb = root.object.get("content_block") orelse return;
             const ty = cb.object.get("type") orelse return;
             if (ty != .string) return;
@@ -421,8 +434,8 @@ const Driver = struct {
                 const kidx = self.tool_count;
                 try self.slot_kind_idx.put(idx, kidx);
                 self.tool_count += 1;
-                const id = cb.object.get("id").?.string;
-                const tname = cb.object.get("name").?.string;
+                const id = utils.jsonStr(cb.object, "id") orelse "";
+                const tname = utils.jsonStr(cb.object, "name") orelse "";
                 try self.out.push(self.io, .{ .toolcall_start = .{
                     .block_index = kidx,
                     .id = try self.allocator.dupe(u8, id),
@@ -433,7 +446,7 @@ const Driver = struct {
         }
 
         if (std.mem.eql(u8, name, "content_block_delta")) {
-            const idx: u32 = @intCast(root.object.get("index").?.integer);
+            const idx = blockIndex(root.object) orelse return;
             const delta = root.object.get("delta") orelse return;
             const ty = delta.object.get("type") orelse return;
             if (ty != .string) return;
@@ -474,10 +487,13 @@ const Driver = struct {
         }
 
         if (std.mem.eql(u8, name, "content_block_stop")) {
-            const idx: u32 = @intCast(root.object.get("index").?.integer);
+            const idx = blockIndex(root.object) orelse return;
             const kind = self.slot_kind.get(idx) orelse return;
             if (kind == .tool_call) {
-                const kidx = self.slot_kind_idx.get(idx).?;
+                // `slot_kind_idx` is populated alongside `slot_kind` in
+                // the `content_block_start` arm, but a truncated or
+                // reordered stream can leave a kind without an index.
+                const kidx = self.slot_kind_idx.get(idx) orelse return;
                 // Anthropic emits input as incremental JSON; the final
                 // concatenated string has been built by the reducer. We
                 // emit an empty toolcall_end because we don't have the
@@ -926,4 +942,49 @@ test "runFromSse handles a tool_use block" {
     try testing.expectEqualStrings("read", tc.name);
     try testing.expectEqualStrings("{\"path\":\"/etc/hosts\"}", tc.arguments_json);
     try testing.expectEqual(types.StopReason.tool_use, msg.stop_reason.?);
+}
+
+// Regression: the SSE driver force-unwrapped JSON fields that the
+// provider is under no obligation to send — `root.object.get("index").?.integer`,
+// `cb.object.get("id").?.string`, `slot_kind_idx.get(idx).?`. A truncated or
+// garbled event (or a schema change) then aborted the whole process via
+// `std.debug.unwrapNull`, the same crash class as the null `bodyErr` unwrap.
+// Every field must now be treated as optional; the event is skipped instead.
+test "runFromSse survives malformed provider JSON without unwrapping null" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    const body =
+        // no "index" at all on any block event
+        "event: message_start\ndata: {}\n\n" ++
+        "event: content_block_start\ndata: {}\n\n" ++
+        "event: content_block_delta\ndata: {}\n\n" ++
+        "event: content_block_stop\ndata: {}\n\n" ++
+        // wrong JSON types for "index" / "id" / "name"
+        "event: content_block_start\ndata: {\"index\":\"zero\"}\n\n" ++
+        "event: content_block_delta\ndata: {\"index\":null}\n\n" ++
+        // index above maxInt(u32): `jsonInt` parses these as u64, so the
+        // cast to u32 must reject them rather than truncate-panic
+        "event: content_block_start\ndata: {\"index\":4294967296,\"content_block\":{\"type\":\"text\"}}\n\n" ++
+        "event: content_block_delta\ndata: {\"index\":18446744073709551615}\n\n" ++
+        "event: content_block_stop\ndata: {\"index\":4294967296}\n\n" ++
+        // tool_use without "id" or "name", then a stop for a block
+        // that never registered an index
+        "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"tool_use\"}}\n\n" ++
+        "event: content_block_stop\ndata: {\"index\":7}\n\n" ++
+        "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+        "event: message_stop\ndata: {}\n\n";
+
+    var cancel = stream_mod.Cancel{};
+    var ch = try newFauxChannel(gpa);
+    defer ch.deinit();
+
+    // Must return normally rather than aborting on a null unwrap.
+    try runFromSse(gpa, io, body, &ch, &cancel);
+
+    var msg = try stream_mod.drainToMessage(&ch, io, gpa, null, null, null);
+    defer msg.deinit(gpa);
+    try testing.expectEqual(types.StopReason.stop, msg.stop_reason.?);
 }

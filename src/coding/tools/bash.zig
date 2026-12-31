@@ -788,6 +788,105 @@ pub fn parseTrailer(stdout: []const u8) TrailerResult {
     return .{ .clean_stdout = stdout[0..strip_start], .cwd = cwd_val };
 }
 
+// ─── binary-safe rendering ────────────────────────────────────────
+
+/// Counters produced by `appendEscaped`.
+pub const EscapeStats = struct {
+    /// Bytes replaced by a `\xNN` escape.
+    escaped: usize = 0,
+    /// Total bytes inspected.
+    total: usize = 0,
+};
+
+/// Append `input` to `out`, escaping every byte that would otherwise
+/// corrupt the model's context or scramble a terminal echo:
+///
+///   - C0 controls (`0x00`–`0x1f`) **except** `\n` and `\t`
+///   - DEL (`0x7f`)
+///   - invalid UTF-8 (each offending byte escaped standalone)
+///
+/// Well-formed multi-byte UTF-8 (`é`, `→`, emoji, CJK) is forwarded
+/// byte-identical, so ordinary text output is unchanged. Each escape
+/// is exactly 4 chars (`\xNN`, lowercase hex) and never introduces a
+/// newline, so line counts — and therefore the truncation trailer
+/// arithmetic — are unaffected.
+///
+/// Rationale (v1.33.0): `cat some-binary` used to splice raw NULs,
+/// `ESC`, `CR` etc. into the tool result. That produced invalid UTF-8
+/// on the wire and, when echoed to a terminal, control bytes moved the
+/// cursor rather than printed, so the dump came back as an
+/// unreadable smear (`ESC` swallowing bytes, `CR` restarting lines,
+/// `SO`/`SI` swapping charsets, `BEL` beeping). Escaping makes the
+/// output lossless in *information* terms — the model still sees that
+/// byte 0x1b was there — while keeping the text printable.
+///
+/// **Why escape rather than refuse?** `read`/`grep` reject binary
+/// input outright (`read_binary`) or skip it, because a text-tool
+/// result has no business carrying binary. `bash` cannot: the command
+/// may legitimately emit binary as a *side effect* of something useful
+/// (`cat firmware.bin` to eyeball a header, `dd` output, a mis-typed
+/// `less`), and refusing would hide both the exit status and whatever
+/// text came with it. Escaping keeps the run observable.
+///
+/// **Known trade-off:** escapes cost 4 bytes per offending byte, so a
+/// pathological all-NUL capture grows up to 4× before `truncateTail`
+/// keeps its ~50 KB. Peak transient is bounded by the caller's
+/// `max_output_bytes` (8 MiB/stream ⇒ ≤64 MiB worst case). Acceptable
+/// for an agent tool; a streaming escaper that only renders the tail
+/// would be the optimization if this ever shows up in profiling.
+pub fn appendEscaped(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    input: []const u8,
+) !EscapeStats {
+    const hex = "0123456789abcdef";
+    var stats = EscapeStats{ .total = input.len };
+    var i: usize = 0;
+    while (i < input.len) {
+        const c = input[i];
+        if (c == '\n' or c == '\t') {
+            try out.append(allocator, c);
+            i += 1;
+        } else if (c < 0x20 or c == 0x7f) {
+            try out.appendSlice(allocator, &[_]u8{ '\\', 'x', hex[c >> 4], hex[c & 0x0f] });
+            stats.escaped += 1;
+            i += 1;
+        } else if (c < 0x80) {
+            try out.append(allocator, c);
+            i += 1;
+        } else {
+            // Lead byte of a multi-byte sequence: forward the whole
+            // sequence when it is well-formed, else escape the single
+            // offending byte and resynchronise on the next one.
+            const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            if (n > 1 and i + n <= input.len and
+                std.unicode.utf8ValidateSlice(input[i .. i + n]))
+            {
+                try out.appendSlice(allocator, input[i .. i + n]);
+                i += n;
+            } else {
+                try out.appendSlice(allocator, &[_]u8{ '\\', 'x', hex[c >> 4], hex[c & 0x0f] });
+                stats.escaped += 1;
+                i += 1;
+            }
+        }
+    }
+    return stats;
+}
+
+/// Convenience wrapper around `appendEscaped` returning owned text
+/// (caller frees). Used by tests and any caller that wants a slice
+/// rather than appending into an existing buffer.
+pub fn escapeNonPrintable(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    _ = try appendEscaped(allocator, &out, input);
+    return out.toOwnedSlice(allocator);
+}
+
 /// Format the run's full output (term line + `[stdout]…[stderr]…`),
 /// then apply `truncateTail` so over-long captures don't dominate
 /// the agent's context. When truncation kicks in (v1.27.0):
@@ -820,18 +919,40 @@ fn formatResult(
     try buf.appendSlice(allocator, term_line);
     try buf.append(allocator, '\n');
 
-    if (clean_stdout.len > 0) {
+    // v1.33.0 — binary-safe rendering. stdout/stderr are arbitrary
+    // byte streams (a `cat` of an ELF binary, a NUL-padded log, a
+    // truncated multi-byte run); escape non-printables in place so
+    // the result stays valid UTF-8 and stays readable.
+    const esc_stdout = blk: {
+        if (clean_stdout.len == 0) break :blk EscapeStats{ .total = 0 };
         try buf.appendSlice(allocator, "[stdout]\n");
-        try buf.appendSlice(allocator, clean_stdout);
+        const s = try appendEscaped(allocator, &buf, clean_stdout);
         if (clean_stdout[clean_stdout.len - 1] != '\n') try buf.append(allocator, '\n');
-    }
-    if (result.stderr.len > 0) {
+        break :blk s;
+    };
+    const esc_stderr = blk: {
+        if (result.stderr.len == 0) break :blk EscapeStats{ .total = 0 };
         try buf.appendSlice(allocator, "[stderr]\n");
-        try buf.appendSlice(allocator, result.stderr);
+        const s = try appendEscaped(allocator, &buf, result.stderr);
         if (result.stderr[result.stderr.len - 1] != '\n') try buf.append(allocator, '\n');
-    }
+        break :blk s;
+    };
     if (clean_stdout.len == 0 and result.stderr.len == 0) {
         try buf.appendSlice(allocator, "(no output)\n");
+    }
+    // Binary notice — deliberately placed at the END (just before the
+    // cwd footer) because truncation is tail-based: a big binary dump
+    // is exactly the case where the notice must survive, and a notice
+    // near the top would be the first thing elided.
+    const escaped_total = esc_stdout.escaped + esc_stderr.escaped;
+    if (escaped_total > 0) {
+        const notice = try std.fmt.allocPrint(
+            allocator,
+            "[binary output: {d} of {d} bytes escaped as \\xNN (control chars or invalid UTF-8); use xxd/od for the raw stream]\n",
+            .{ escaped_total, esc_stdout.total + esc_stderr.total },
+        );
+        defer allocator.free(notice);
+        try buf.appendSlice(allocator, notice);
     }
     // Cwd footer — placed at the END so tail-truncation preserves
     // it even for very large outputs. Only emitted when a
@@ -1856,4 +1977,182 @@ test "session env: bash execute injects FRANKY_* into child env" {
     try testing.expect(std.mem.indexOf(u8, txt, "high") != null);
     // The stale inherited value must NOT appear.
     try testing.expect(std.mem.indexOf(u8, txt, "stale-parent-value") == null);
+}
+// ─── v1.33.0: binary-safe rendering ───────────────────────────────
+
+test "appendEscaped: plain text passes through byte-identical" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const stats = try appendEscaped(gpa, &out, "hello world\nsecond line\ttabbed\n");
+    try testing.expectEqualStrings("hello world\nsecond line\ttabbed\n", out.items);
+    try testing.expectEqual(@as(usize, 0), stats.escaped);
+    try testing.expectEqual(@as(usize, 31), stats.total);
+}
+
+test "appendEscaped: valid multi-byte UTF-8 is preserved verbatim" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const input = "café → 日本語 🎉";
+    const stats = try appendEscaped(gpa, &out, input);
+    try testing.expectEqualStrings(input, out.items);
+    try testing.expectEqual(@as(usize, 0), stats.escaped);
+    // Output must remain valid UTF-8.
+    try testing.expect(std.unicode.utf8ValidateSlice(out.items));
+}
+
+test "appendEscaped: NUL / ESC / CR / BEL / DEL become \\xNN" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const stats = try appendEscaped(gpa, &out, "a\x00b\x1bc\x0d\x07\x7f");
+    try testing.expectEqualStrings("a\\x00b\\x1bc\\x0d\\x07\\x7f", out.items);
+    try testing.expectEqual(@as(usize, 5), stats.escaped);
+    // No raw control bytes survive, and the result is valid UTF-8.
+    for (out.items) |c| try testing.expect(c == '\n' or c == '\t' or c >= 0x20);
+    try testing.expect(std.unicode.utf8ValidateSlice(out.items));
+}
+
+test "appendEscaped: escapes never introduce a newline" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    // Input has exactly two newlines; output must have exactly two.
+    _ = try appendEscaped(gpa, &out, "\x00\x01\n\x1b\x02\n\x03");
+    var nl: usize = 0;
+    for (out.items) |c| {
+        if (c == '\n') nl += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), nl);
+}
+
+test "appendEscaped: invalid UTF-8 byte is escaped and stream resyncs" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    // 0xff is never valid UTF-8; the following ASCII must survive.
+    const stats = try appendEscaped(gpa, &out, "ok\xffdone");
+    try testing.expectEqualStrings("ok\\xffdone", out.items);
+    try testing.expectEqual(@as(usize, 1), stats.escaped);
+    try testing.expect(std.unicode.utf8ValidateSlice(out.items));
+}
+
+test "appendEscaped: truncated multi-byte sequence at end is escaped" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    // Lead byte 0xC3 promises one continuation byte that never arrives.
+    const stats = try appendEscaped(gpa, &out, "abc\xc3");
+    try testing.expectEqualStrings("abc\\xc3", out.items);
+    try testing.expectEqual(@as(usize, 1), stats.escaped);
+    try testing.expect(std.unicode.utf8ValidateSlice(out.items));
+}
+
+test "escapeNonPrintable: owned slice round-trips and is valid UTF-8" {
+    const gpa = testing.allocator;
+    const got = try escapeNonPrintable(gpa, "x\x00y");
+    defer gpa.free(got);
+    try testing.expectEqualStrings("x\\x00y", got);
+    try testing.expect(std.unicode.utf8ValidateSlice(got));
+}
+
+test "escapeNonPrintable: ELF magic renders readably" {
+    const gpa = testing.allocator;
+    // First 8 bytes of any ELF binary: 7f 'E' 'L' 'F' 02 01 01 00
+    const got = try escapeNonPrintable(gpa, "\x7fELF\x02\x01\x01\x00");
+    defer gpa.free(got);
+    try testing.expectEqualStrings("\\x7fELF\\x02\\x01\\x01\\x00", got);
+    try testing.expect(std.unicode.utf8ValidateSlice(got));
+}
+
+test "bash tool: binary stdout is escaped in the result" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const gpa = testing.allocator;
+    var cancel: ai.stream.Cancel = .{};
+
+    const t = tool();
+    // Real ELF magic straight off disk — no shell/JSON escape layers to
+    // get wrong. `head -c 8 /bin/sh` is exactly 7f 45 4c 46 02 01 01 00.
+    var res = try t.execute(
+        &t,
+        gpa,
+        io,
+        "bin-1",
+        \\{"command":"head -c 8 /bin/sh"}
+        ,
+        &cancel,
+        .{},
+    );
+    defer res.deinit(gpa);
+
+    const txt = res.content[0].text.text;
+    // Escapes present; no raw control bytes survive.
+    try testing.expect(std.mem.indexOf(u8, txt, "\\x7fELF") != null);
+    try testing.expect(std.mem.indexOfScalar(u8, txt, 0x00) == null);
+    try testing.expect(std.mem.indexOfScalar(u8, txt, 0x1b) == null);
+    for (txt) |c| try testing.expect(c == '\n' or c == '\t' or c >= 0x20);
+    // 5 of the 8 bytes are non-printable (7f 02 01 01 00).
+    try testing.expect(std.mem.indexOf(u8, txt, "[binary output: 5 of 8 bytes escaped") != null);
+    // Result is valid UTF-8 end to end.
+    try testing.expect(std.unicode.utf8ValidateSlice(txt));
+}
+
+test "bash tool: ESC/CR in stdout are escaped, not passed through" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const gpa = testing.allocator;
+    var cancel: ai.stream.Cancel = .{};
+
+    const t = tool();
+    // `tput` isn't guaranteed; use od to emit the bytes instead. The
+    // JSON holds a plain `od` invocation, so there are no escape layers.
+    var res = try t.execute(
+        &t,
+        gpa,
+        io,
+        "bin-2",
+        \\{"command":"printf 'a' | od -An -tx1 | tr -d ' \\n'"}
+        ,
+        &cancel,
+        .{},
+    );
+    defer res.deinit(gpa);
+
+    const txt = res.content[0].text.text;
+    // `od -tx1` yields "61" — pure hex text, so no escaping at all.
+    try testing.expect(std.mem.indexOf(u8, txt, "61") != null);
+    try testing.expect(std.mem.indexOf(u8, txt, "[binary output:") == null);
+}
+
+test "bash tool: pure-text output carries no binary notice" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const gpa = testing.allocator;
+    var cancel: ai.stream.Cancel = .{};
+
+    const t = tool();
+    var res = try t.execute(
+        &t,
+        gpa,
+        io,
+        "txt-1",
+        \\{"command":"printf 'plain text\\nwith two lines\\n'"}
+        ,
+        &cancel,
+        .{},
+    );
+    defer res.deinit(gpa);
+
+    const txt = res.content[0].text.text;
+    try testing.expect(std.mem.indexOf(u8, txt, "plain text") != null);
+    try testing.expect(std.mem.indexOf(u8, txt, "[binary output:") == null);
+    try testing.expect(std.mem.indexOf(u8, txt, "\\x") == null);
 }

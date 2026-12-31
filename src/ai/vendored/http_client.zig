@@ -382,8 +382,12 @@ pub const Connection = struct {
                     &tls.connection.stream_writer.interface,
                     tlsOptions(client, remote_host, tls_read_buffer, socket_write_buffer, &random_buffer),
                 ) catch |err| switch (err) {
-                    error.WriteFailed => return tls.connection.stream_writer.err.?,
-                    error.ReadFailed => return tls.connection.stream_reader.err.?,
+                    // The `err` fields are only set when the failure came
+                    // from the socket layer itself; a failure raised by
+                    // the buffered writer/reader leaves them null. Never
+                    // unwrap them — fall back to the wrapper error.
+                    error.WriteFailed => return tls.connection.stream_writer.err orelse error.WriteFailed,
+                    error.ReadFailed => return tls.connection.stream_reader.err orelse error.ReadFailed,
                     else => |e| return e,
                 },
             };
@@ -416,10 +420,10 @@ pub const Connection = struct {
             .tls => {
                 if (disable_tls) unreachable;
                 const tls: *const Tls = @alignCast(@fieldParentPtr("connection", c));
-                return tls.client.read_err orelse c.stream_reader.err.?;
+                return tls.client.read_err orelse c.stream_reader.err;
             },
             .plain => {
-                return c.stream_reader.err.?;
+                return c.stream_reader.err;
             },
         };
     }
@@ -1241,7 +1245,11 @@ pub const Request = struct {
             // the correct state. This causes `new_location` to be invalidated.
             const reader = r.reader.bodyReader(&.{}, head.transfer_encoding, head.content_length);
             _ = reader.discardRemaining() catch |err| switch (err) {
-                error.ReadFailed => return r.reader.body_err.?,
+                // Same hazard as in `fetch`: `body_err` is only latched on
+                // the chunked paths, so it can be null here (e.g. a
+                // Content-Length redirect body whose socket died). Never
+                // unwrap it — `ReadFailed` is already the contract here.
+                error.ReadFailed => return r.reader.body_err orelse error.ReadFailed,
             };
         }
         const new_uri = r.uri.resolveInPlace(location.len, aux_buf) catch |err| switch (err) {
@@ -2039,6 +2047,44 @@ pub const FetchError = Uri.ParseError || RequestError || Request.ReceiveHeadErro
     UnsupportedCompressionMethod,
 };
 
+/// Best-effort resolution of the transport-level error behind a response
+/// body read that failed with `error.ReadFailed`.
+///
+/// `Response.bodyErr()` is only latched by the stdlib reader on the
+/// **chunked** transfer paths (`chunkedStream` / `chunkedDiscard`), so a
+/// `Content-Length` body or a connection-close-delimited body whose
+/// socket failed mid-read leaves it `null`.
+///
+/// Returns the latched body error, else the connection's socket error
+/// (`Connection.getReadError` — peer reset, timeout, …), else `null` when
+/// the failure did not originate in the socket read (e.g. a decompressor
+/// failure). Shared by `fetch` below and `src/ai/http.zig`'s
+/// `fetchPhased`, so both paths classify identical failures identically.
+/// Callers that own a narrower error set must narrow the result; see
+/// `bodyReadError`.
+pub fn resolveBodyReadError(response: *const Response) ?anyerror {
+    if (response.bodyErr()) |e| return e;
+    if (response.request.connection) |c| return c.getReadError();
+    return null;
+}
+
+/// Resolve the error for a response body read that failed with
+/// `error.ReadFailed`, narrowed to this module's `FetchError` (mirrors
+/// `src/ai/http.zig`'s fallback so `classifyTransport`/retry see the real
+/// transport failure rather than a bare `ReadFailed`).
+///
+/// `resolveBodyReadError` can surface errors outside `FetchError` (TLS
+/// alerts, decompressor codes), so narrow at runtime: the first name both
+/// sets share wins, and anything else degrades to `error.ReadFailed`.
+fn bodyReadError(response: *const Response) FetchError {
+    if (resolveBodyReadError(response)) |e| {
+        inline for (@typeInfo(FetchError).error_set.error_names.?) |name| {
+            if (std.mem.eql(u8, name, @errorName(e))) return @errorCast(e);
+        }
+    }
+    return error.ReadFailed;
+}
+
 /// Perform a one-shot HTTP request with the provided options.
 ///
 /// This function is threadsafe.
@@ -2081,7 +2127,11 @@ pub fn fetch(client: *Client, options: FetchOptions) FetchError!FetchResult {
     const response_writer = options.response_writer orelse {
         const reader = response.reader(&.{});
         _ = reader.discardRemaining() catch |err| switch (err) {
-            error.ReadFailed => return response.bodyErr().?,
+            // `bodyErr()` is only latched on the chunked transfer
+            // paths; a Content-Length / connection-close body whose
+            // socket died mid-read leaves it null. Never unwrap it —
+            // fall back to the socket error, then to `ReadFailed`.
+            error.ReadFailed => return bodyReadError(&response),
         };
         return .{ .status = response.head.status };
     };
@@ -2099,7 +2149,7 @@ pub fn fetch(client: *Client, options: FetchOptions) FetchError!FetchResult {
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
 
     _ = reader.streamRemaining(response_writer) catch |err| switch (err) {
-        error.ReadFailed => return response.bodyErr().?,
+        error.ReadFailed => return bodyReadError(&response),
         else => |e| return e,
     };
 
