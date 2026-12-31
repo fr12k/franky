@@ -733,8 +733,8 @@ fn fetchPhased(
 
     const response_writer = opts.response_writer orelse {
         const reader = response.reader(&.{});
-        _ = reader.discardRemaining() catch {
-            const body_err = response.bodyErr().?;
+        _ = reader.discardRemaining() catch |err| {
+            const body_err = bodyReadError(&response, err);
             if (toleratedChunkTruncation(body_err, content_type_snapshot)) {
                 return .{ .status = response.head.status };
             }
@@ -760,7 +760,7 @@ fn fetchPhased(
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
     _ = reader.streamRemaining(response_writer) catch |e| switch (e) {
         error.ReadFailed => {
-            const body_err = response.bodyErr().?;
+            const body_err = bodyReadError(&response, e);
             if (toleratedChunkTruncation(body_err, content_type_snapshot)) {
                 // Bytes streamed before the truncation are already in
                 // `response_writer`. SSE callers parse them via the
@@ -773,6 +773,34 @@ fn fetchPhased(
     };
 
     return .{ .status = response.head.status };
+}
+
+/// Resolve the concrete error for a failed response-body read.
+///
+/// `Response.bodyErr()` is only latched by the stdlib reader on the
+/// **chunked** transfer paths (`chunkedStream` / `chunkedDiscard` in
+/// `std.http`). A body read can fail with `error.ReadFailed` while
+/// `reader.body_err` stays `null` in several real cases:
+///   - a `Content-Length` body whose socket died mid-body (peer reset,
+///     NAT rebinding, watchdog `shutdown`);
+///   - a connection-close-delimited body (no `Content-Length`, no
+///     `Transfer-Encoding: chunked` — some SSE gateways);
+///   - a decompressor failure (`Content-Encoding: gzip|deflate|zstd`):
+///     `flate.Decompress.streamFallible` latches the codec error on its
+///     own struct and reports `error.ReadFailed` to us.
+///
+/// Unwrapping the optional unconditionally therefore panicked with
+/// `unwrapNull` — "attempt to use null value" — and aborted the whole
+/// agent mid-stream (the production `fetchPhased` crash). Fall back to
+/// the socket-level error when we have one so `classifyTransport` and
+/// `mapHttpError` can route it like any other transport failure, and to
+/// `error.ReadFailed` otherwise.
+fn bodyReadError(response: *const Client.Response, stream_err: anyerror) anyerror {
+    // Delegates the bodyErr/getReadError fallback chain to the vendored
+    // client so this path and `Client.fetch` cannot drift apart.
+    if (Client.resolveBodyReadError(response)) |e| return e;
+    log.log(.debug, "http", "body_err_missing", "body read failed ({s}) without a latched bodyErr; falling back to it", .{@errorName(stream_err)});
+    return stream_err;
 }
 
 /// Some upstream servers (notably Ollama-derived ones, and the
@@ -1494,6 +1522,11 @@ const StallPhase = enum {
     /// Ollama-style truncation that `toleratedChunkTruncation` is
     /// supposed to absorb.
     chunk_truncate_sse,
+    /// Replies with a `Content-Encoding: gzip` body the decompressor
+    /// rejects. The body read fails with `error.ReadFailed` while
+    /// `Response.bodyErr()` stays null (stdlib only latches it on the
+    /// chunked paths) — the shape that used to force-unwrap to null.
+    garbled_gzip,
 };
 
 const StallServer = struct {
@@ -1564,6 +1597,25 @@ fn stallServerLoop(s: *StallServer) void {
                 "Connection: close\r\n" ++
                 "\r\n" ++
                 "e\r\ndata: [DONE]\n\n\r\n";
+            var wbuf: [256]u8 = undefined;
+            var w = stream.writer(s.io, &wbuf);
+            w.interface.writeAll(reply) catch {};
+            w.interface.flush() catch {};
+        },
+        .garbled_gzip => {
+            // `Content-Length` body (not chunked) advertised as gzip
+            // but carrying garbage. The flate decompressor latches the
+            // codec error on its own struct and reports
+            // `error.ReadFailed`; `http.Reader.body_err` is untouched
+            // and stays null.
+            const reply =
+                "HTTP/1.1 200 OK\r\n" ++
+                "Content-Type: application/json\r\n" ++
+                "Content-Encoding: gzip\r\n" ++
+                "Content-Length: 8\r\n" ++
+                "Connection: close\r\n" ++
+                "\r\n" ++
+                "not-gzip";
             var wbuf: [256]u8 = undefined;
             var w = stream.writer(s.io, &wbuf);
             w.interface.writeAll(reply) catch {};
@@ -1741,6 +1793,53 @@ test "fetchPhased: tolerates chunk-truncated SSE without segfaulting on invalida
     // The pre-truncation chunk bytes must have been delivered to the
     // body writer — SSE callers parse them via the `[DONE]` sentinel.
     try testing.expectEqualStrings("data: [DONE]\n\n", bw.written());
+}
+
+// Regression: the body-read error path force-unwrapped
+// `response.bodyErr().?`. The stdlib only latches `body_err` on the
+// chunked transfer paths, so any other mid-body failure (socket reset on
+// a Content-Length body, a connection-close-delimited body, a
+// decompressor error) unwrapped null and panicked the whole process with
+// `std.debug.unwrapNull` — the production `fetchPhased` crash. Here the
+// server advertises gzip but sends garbage, so the decompressor reports
+// `error.ReadFailed` with `bodyErr()` still null. The call must return
+// an error, not abort.
+test "fetchPhased: garbled gzip body returns an error instead of unwrapping a null bodyErr" {
+    var threaded = test_h.threadedIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var s = bindStallServer(io, .garbled_gzip, 0) orelse return;
+    defer s.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, stallServerLoop, .{&s});
+    defer server_thread.join();
+
+    var client = Client{ .allocator = gpa, .io = io };
+    defer client.deinit();
+
+    var bw = std.Io.Writer.Allocating.init(gpa);
+    defer bw.deinit();
+
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/", .{s.port});
+    defer gpa.free(url);
+
+    var cancel: stream_mod.Cancel = .{};
+    var pi: PhaseInfo = .{};
+    const result = fetchWithRetryAndTimeoutsAndHooksAndPhases(
+        &client,
+        .{ .location = .{ .url = url }, .method = .GET },
+        &bw,
+        &cancel,
+        .{ .max_retries = 0 },
+        .{ .connect_ms = 5_000, .upload_ms = 5_000, .first_byte_ms = 5_000 },
+        .{},
+        &pi,
+    );
+
+    // Any error is acceptable — the point is that we neither panic nor
+    // report a bogus 200 with a corrupt body.
+    try testing.expect(std.meta.isError(result));
 }
 
 // ─── v1.16.1 — writeTraceFile tests ────────────────────────────
