@@ -366,6 +366,20 @@ Discovery, registration and token requests have a 30-second HTTP timeout;
 this is separate from `callback_timeout_seconds`, which only starts once
 the authorization URL has been produced.
 
+**Standards alignment.** This flow implements the *user-delegates*
+profile (§10.4.1) of the IETF WIMSE AIMS draft
+(`draft-ietf-wimse-aims`): OAuth 2.1 authorization code + PKCE S256,
+RFC 8414/9728 discovery with exact issuer validation, RFC 7591 dynamic
+registration as a public client (no static client secret — configuring
+one logs a warning, as AIMS §7 treats static secrets as an antipattern
+for agent identity), RFC 8707 `resource` audience restriction, and
+least-scope requests (§10.9). Known gaps against AIMS: no WIMSE/SPIFFE
+workload identity or WPT-based application-layer authentication
+(§6–§9 — the referenced specs are still drafts; RFC 8705 mTLS client
+auth is the likely next step), and no client-credentials / JWT-assertion
+grant for agent-obtains-own-authorization (§10.4.2). See
+`docs/design/aims-alignment.md` for the full assessment.
+
 ### Capability roles (§5.10)
 
 A **role** is a coarse capability tier picked at session init. It
