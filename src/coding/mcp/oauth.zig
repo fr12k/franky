@@ -694,6 +694,16 @@ pub fn authorize(
         client_secret = grant.client_secret;
     }
 
+    // Static client secrets are an antipattern for agent identity
+    // (draft-ietf-wimse-aims §7): they are long-lived bearer
+    // artifacts that are not cryptographically bound to the agent.
+    // The dynamic-registration path avoids them; warn when one is
+    // configured explicitly so operators can move to a workload
+    // identity mechanism (e.g. RFC 8705 mTLS) when available.
+    if (oauth.client_secret != null) {
+        log.log(.warn, "mcp-oauth", "config", "static client_secret configured for server '{s}' — prefer dynamic registration (public client + PKCE) or a workload-identity client authentication mechanism", .{server.name});
+    }
+
     // 4. Select the redirect before registration. Without an external
     // broker, bind even for pre-registered clients (MCP convention).
     var receiver: ?LoopbackReceiver = null;
